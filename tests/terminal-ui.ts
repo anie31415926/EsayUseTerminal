@@ -11,6 +11,12 @@ import { showMenu } from '../src/ui/ContextMenu'
 import { runLayoutTests } from './terminal-layout'
 import { runImageInputTests } from './image-input'
 import { runNativeDraftTests } from './native-draft'
+import { runDraftTransferTests } from './native-draft-transfer'
+import { WorkspaceManager } from '../src/core/WorkspaceManager'
+import { InputEditor } from '../src/ui/InputEditor'
+import { SessionInput } from '../src/terminal/SessionInput'
+import { runMessageNavigationTests } from './message-navigation'
+import type { InstanceCommand, InstanceConfig, InstanceResult } from '../src/shared/instances'
 
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
 const settle = async () => { await frame(); await frame() }
@@ -27,6 +33,7 @@ async function runRegressionTests() {
   const host = document.getElementById('terminal-host')!
   await runShortcutTests(test)
   await runNativeDraftTests(test)
+  await runDraftTransferTests(test)
   const makeTerm = () => {
     const el = document.createElement('div')
     el.className = 'session-host'
@@ -124,12 +131,27 @@ async function runRegressionTests() {
 
   let spawnCount = 0
   let newWindowCount = 0
+  let managerOpenCount = 0
   let pickedFolder: string | null = null
   let failSpawn = false
   const spawnOptions: { cwd?: string }[] = []
   const dataHandlers = new Map<string, (data: string) => void>()
+  const editHandlers = new Map<string, (request: { id: string; text: string }) => void>()
+  const editClosedHandlers = new Map<string, (id: string) => void>()
+  const completedDrafts: { id: string; text: string | null }[] = []
   const writes: { id: string; text: string }[] = []
+  let instanceCommand: ((command: InstanceCommand) => Promise<InstanceResult>) | undefined
+  let identifyWindow: ((sessionId?: string) => void) | undefined
+  let instanceConfigChanged: ((config: InstanceConfig) => void) | undefined
   Object.assign(window, { spark: {
+    instances: {
+      boot: async () => ({ manager: false, id: '0378a7c6-8e75-4a51-9c34-f1442c3e6809', pid: 73512, config: { name: '测试实例', group: '', cwd: '' } }),
+      report: () => {},
+      onCommand: (callback: typeof instanceCommand) => { instanceCommand = callback; return () => { instanceCommand = undefined } },
+      onIdentify: (callback: typeof identifyWindow) => { identifyWindow = callback; return () => { identifyWindow = undefined } },
+      onConfigChanged: (callback: typeof instanceConfigChanged) => { instanceConfigChanged = callback; return () => { instanceConfigChanged = undefined } },
+      openManager: async () => { managerOpenCount++ }
+    },
     spawn: async (opts: { cwd?: string }) => {
       if (failSpawn) throw new Error('spawn denied')
       spawnOptions.push(opts)
@@ -144,9 +166,16 @@ async function runRegressionTests() {
     detectShells: async () => ['test.exe'], listSessions: async () => [], getAutoPack: async () => '',
     onData: (id: string, callback: (data: string) => void) => { dataHandlers.set(id, callback); return () => dataHandlers.delete(id) },
     onExit: () => () => {},
+    onEdit: (id: string, callback: (request: { id: string; text: string }) => void) => { editHandlers.set(id, callback); return () => editHandlers.delete(id) },
+    onEditClosed: (id: string, callback: (requestId: string) => void) => { editClosedHandlers.set(id, callback); return () => editClosedHandlers.delete(id) },
+    completeEdit: async (id: string, requestId: string, text: string | null) => {
+      completedDrafts.push({ id, text })
+      setTimeout(() => { editClosedHandlers.get(id)?.(requestId); dataHandlers.get(id)?.('\x1b[?2004l\r\n\x1b[?2004h› ') }, 0)
+    },
     window: { setBg: async () => {}, newWindow: async () => { newWindowCount++ } }
   } })
-  await runLayoutTests(test)
+  await runLayoutTests(test, (id, data) => dataHandlers.get(id)!(data))
+  await runMessageNavigationTests(test, (id, data) => dataHandlers.get(id)!(data))
   spawnCount = 0
   spawnOptions.length = 0
   writes.length = 0
@@ -154,6 +183,26 @@ async function runRegressionTests() {
   await settle()
   const textarea = host.querySelector<HTMLTextAreaElement>('textarea')!
   assert(!!textarea, 'main app did not create a terminal')
+  await test('window identification never sends keys, opens an editor or changes its color on rename', async () => {
+    const start = writes.length
+    const sessionId = document.querySelector<HTMLElement>('.tab.active')!.dataset.id!
+    const color = document.getElementById('app')!.style.getPropertyValue('--instance-color')
+    assert(document.querySelector('.window-instance-id')!.textContent === '窗口 #73512', 'caption lacks its unique window label')
+    assert((await instanceCommand!({ type: 'focus', sessionId, identify: true })).ok, 'exact focus target failed')
+    identifyWindow!(sessionId)
+    assert(!document.querySelector<HTMLElement>('.instance-locator')!.hidden, 'identification did not show')
+    assert(document.querySelector('.instance-locator-tab')!.textContent === document.querySelector('.tab.active .tab-title')!.textContent, 'locator identifies the wrong tab')
+    instanceConfigChanged!({ name: '同名终端', group: '测试', cwd: '' })
+    assert(document.querySelector('.window-instance-name')!.textContent === '同名终端', 'renamed instance caption is stale')
+    assert(document.querySelector('.instance-locator-name')!.textContent === '同名终端', 'visible locator retained the old name')
+    assert(document.title.includes('同名终端') && document.title.includes('窗口 #73512'), 'document title lacks matching identity')
+    assert(document.getElementById('app')!.style.getPropertyValue('--instance-color') === color, 'rename changed the outline color')
+    document.querySelector<HTMLButtonElement>('.instance-locator button')!.click()
+    assert(document.querySelector<HTMLElement>('.instance-locator')!.hidden, 'dismiss did not hide the locator')
+    assert(!(await instanceCommand!({ type: 'focus', sessionId: 'missing-tab', identify: true })).ok, 'missing target was accepted')
+    assert(writes.length === start && !document.querySelector('.native-draft-editor[open]'), 'identification sent keys or opened a draft editor')
+    instanceConfigChanged!({ name: '测试实例', group: '', cwd: '' })
+  })
   const press = (code: string, options: KeyboardEventInit = {}) => {
     textarea.focus()
     textarea.dispatchEvent(new KeyboardEvent('keydown', { code, bubbles: true, cancelable: true, ...options }))
@@ -164,6 +213,13 @@ async function runRegressionTests() {
     press('KeyN', { ctrlKey: true, shiftKey: true })
     assert(newWindowCount === 2, 'new-window controls did not reach the window service exactly once')
     assert(writes.length === start, 'new-window shortcut leaked into the terminal')
+  })
+  await test('instance-manager entry opens the manager without creating a terminal or leaking input', async () => {
+    const start = writes.length
+    const sessions = spawnCount
+    document.getElementById('btn-instance-manager')!.click()
+    await settle()
+    assert(managerOpenCount === 1 && spawnCount === sessions && writes.length === start, 'manager entry changed the single-instance terminal workflow')
   })
   await test('terminal pointer is an arrow and preserves link and column-selection cursors', () => {
     const element = host.querySelector<HTMLElement>('.xterm')!
@@ -298,7 +354,7 @@ async function runRegressionTests() {
   })
   await test('Codex content pack preserves terminal history', () => {
     assert(BUILTIN_PACKS.filter((pack) => pack.launchCommand?.startsWith('codex ')).every((pack) => pack.launchCommand!.includes('--no-alt-screen')), 'Codex pack enables alternate screen without scrollback')
-    assert(BUILTIN_PACKS.filter((pack) => pack.launchCommand?.startsWith('codex ')).every((pack) => pack.launchCommand!.includes('tui.alternate_screen=never') && pack.launchCommand!.includes('tui.fullscreen_transcript=false')), 'Codex pack allows resumed threads to take over transcript scrolling')
+    assert(BUILTIN_PACKS.filter((pack) => pack.launchCommand?.startsWith('codex ')).every((pack) => !pack.launchCommand!.includes('tui.alternate_screen=') && pack.launchCommand!.includes('tui.fullscreen_transcript=false')), 'Codex pack disables daemon navigation or allows application-owned transcript scrolling')
   })
   await test('selecting a content pack and clicking launch starts and submits its full prompt', async () => {
     const waitUntil = async (check: () => boolean) => {
@@ -311,23 +367,40 @@ async function runRegressionTests() {
     const pack = BUILTIN_PACKS[0]
     const select = document.getElementById('pack-select') as HTMLSelectElement
     select.value = pack.id
+    document.getElementById('btn-new-tab')!.click()
+    await settle()
+    const count = spawnCount
+    document.getElementById('pack-launch')!.click()
     document.getElementById('pack-launch')!.click()
     await waitUntil(() => dataHandlers.has('mock-2'))
     const emit = dataHandlers.get('mock-2')!
     emit('PS C:\\work> ')
     await waitUntil(() => writes.filter((item) => item.id === 'mock-2').length >= 2)
-    emit('\r\n\x1b[?2004h› ')
+    emit('\r\n\x1b]7502;editor=spark\x07\x1b]7501;state=idle:app=codex\x07\x1b[?2004h› ')
+    await waitUntil(() => writes.some((item) => item.id === 'mock-2' && item.text === '\x07'))
+    editHandlers.get('mock-2')!({ id: 'pack-draft', text: '' })
     await waitUntil(() => writes.filter((item) => item.id === 'mock-2').length >= 4)
     const sent = writes.filter((item) => item.id === 'mock-2').map((item) => item.text)
-    assert(spawnCount === 2, 'one click created multiple terminals')
+    assert(spawnCount === count && spawnCount === 2, 'pack created a new terminal instead of reusing the selected tab')
     assert(sent[0] === pack.launchCommand && sent[1] === '\r', 'launch command was not executed')
-    assert(sent[2] === '\x1b[200~' + pack.injectText!.replace(/\r?\n/g, '\r') + '\x1b[201~', 'full prompt was not pasted in one operation')
+    assert(sent[2] === '\x07' && completedDrafts.at(-1)?.text === pack.injectText, 'full prompt was not transferred through the native editor')
     assert(sent[3] === '\r', 'button left content in the input box instead of submitting')
+    await waitUntil(() => document.getElementById('workspace-bar')!.hidden)
+    assert(document.getElementById('btn-workspace-toggle')!.getAttribute('aria-expanded') === 'false', 'completed pack did not update workspace disclosure')
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyB', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }))
+    assert(!document.getElementById('workspace-bar')!.hidden && select.value === pack.id, 'workspace shortcut did not restore the selected pack')
+    assert(listShortcuts().some((shortcut) => shortcut.command === 'workspace.toggle'), 'workspace disclosure shortcut is missing from the shared catalog')
   })
   const draft = () => document.querySelector<HTMLTextAreaElement>('.input-editor:not([hidden]) textarea')!
   const draftKey = (code: string, options: KeyboardEventInit = {}) => {
     draft().dispatchEvent(new KeyboardEvent('keydown', { code, bubbles: true, cancelable: true, ...options }))
   }
+  await test('Codex pack keeps native terminal focus so application navigation keys remain available', () => {
+    const native = host.querySelector<HTMLElement>('.session-host:not([style*="display: none"]) textarea')!
+    assert(!draft() && document.activeElement === native, 'pack stole native Codex keyboard focus')
+    native.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyE', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }))
+    assert(!!draft(), 'optional local draft editor could not be opened explicitly')
+  })
   await test('Codex local draft supports Chinese text undo/redo before any PTY write', () => {
     const editor = draft()
     assert(!!editor && document.activeElement === editor, 'Codex pack did not focus its draft editor')
@@ -355,18 +428,63 @@ async function runRegressionTests() {
     assert(writes.length === start, 'selecting or replacing a draft wrote to the PTY')
     editor.setSelectionRange(editor.value.length, editor.value.length)
   })
-  await test('draft Enter submits once and cannot undo already-sent text', async () => {
+  await test('manual draft sends while Codex is working, without idle gating or a post-transfer delay', async () => {
     const editor = draft()
+    dataHandlers.get('mock-2')!('\x1b]7501;state=working:app=codex\x07')
+    await settle()
     const start = writes.length
     draftKey('Enter')
     draftKey('Enter')
     assert(editor.readOnly, 'draft remained editable during submission')
-    await new Promise<void>((resolve) => setTimeout(resolve, 300))
+    await settle()
+    assert(writes.at(-1)?.text === '\x07', 'local Codex draft did not use the complete native draft transport')
+    const transferStart = writes.length
+    const toggle = document.querySelector<HTMLButtonElement>('.input-editor-terminal')!
+    assert(toggle.disabled && document.querySelector('.input-editor')!.getAttribute('aria-busy') === 'true', 'pending send has no busy state or permits changing input mode')
+    draftKey('KeyE', { ctrlKey: true, shiftKey: true })
+    assert(!editor.closest<HTMLElement>('.input-editor')!.hidden, 'input shortcut hid a pending send')
+    assert(writes.length === transferStart, 'pending send submitted before the helper returned')
+    editHandlers.get('mock-2')!({ id: 'local-draft', text: '' })
+    await new Promise<void>((resolve) => setTimeout(resolve, 80))
     assert(writes.length === start + 2, 'draft Enter submitted twice or did not submit')
-    assert(writes[start].text === '\x1b[200~检查这个项目\x1b[201~' && writes[start + 1].text === '\r', 'draft was not pasted and submitted separately')
+    assert(writes[start].text === '\x07' && completedDrafts.at(-1)?.text === '检查这个项目' && writes[start + 1].text === '\r', 'draft was not transferred whole and submitted separately')
     assert(editor.value === '' && !editor.readOnly, 'sent draft was not reset')
     draftKey('KeyZ', { ctrlKey: true })
     assert(editor.value === '', 'undo restored an already-sent draft')
+  })
+  await test('a manual URL draft also sends when Codex stops reporting task status', async () => {
+    const editor = draft()
+    const text = '能看https://example.com/projects/a1/issues/views/3878?\nmode=table&query=中文&tabId=4892&viewId=3878\n这个网页吗'
+    dataHandlers.get('mock-2')!('\x1b]7502;editor=spark\x07\x1b[?2004h› ')
+    await settle()
+    editor.value = text
+    const start = writes.length
+    draftKey('Enter')
+    await settle()
+    assert(writes.at(-1)?.text === '\x07', 'missing idle status blocked manual input')
+    editHandlers.get('mock-2')!({ id: 'url-draft', text: '' })
+    await new Promise<void>((resolve) => setTimeout(resolve, 80))
+    assert(writes.length === start + 2 && writes.at(-1)?.text === '\r', 'URL draft was not submitted exactly once')
+    assert(completedDrafts.at(-1)?.text === text && editor.value === '', 'URL or Unicode content was altered')
+  })
+  await test('local Codex draft conflicts preserve both drafts without pressing Enter and allow a later retry', async () => {
+    const editor = draft()
+    const text = '第一段\n\n' + '完整的中文长文本\n'.repeat(3000) + '最后一行'
+    editor.value = text
+    const start = writes.length
+    draftKey('Enter')
+    await settle()
+    editHandlers.get('mock-2')!({ id: 'occupied-native', text: 'native original' })
+    await settle()
+    assert(editor.value === text && !editor.readOnly, 'conflict lost or locked the application draft')
+    assert(completedDrafts.at(-1)?.text === null && writes.slice(start).every((item) => item.text === '\x07'), 'conflict overwrote the native draft or sent Enter')
+    assert(document.querySelector('.input-editor-error')!.textContent!.includes('已有内容'), 'conflict did not explain recovery')
+    draftKey('Enter')
+    await settle()
+    editHandlers.get('mock-2')!({ id: 'long-local-draft', text: '' })
+    await new Promise<void>((resolve) => setTimeout(resolve, 300))
+    assert(completedDrafts.at(-1)?.text === text && editor.value === '', 'retry split or lost the long draft')
+    assert(writes.slice(start).filter((item) => item.text === '\r').length === 1, 'retry submitted more than once')
   })
   await test('draft newline and IME confirmation are not consumed as submit shortcuts', () => {
     const start = writes.length
@@ -409,7 +527,7 @@ async function runRegressionTests() {
     await new Promise<void>((resolve) => setTimeout(resolve, 300))
     assert(!document.querySelector('.input-editor'), 'closed session retained its editor')
     const sent = writes.slice(start)
-    assert(sent.length <= 1 && sent.every((item) => item.text.startsWith('\x1b[200~')), 'closing a draft sent a deferred Enter')
+    assert(sent.length <= 1 && sent.every((item) => item.text === '\x07' || item.text.startsWith('\x1b[200~')), 'closing a draft sent a deferred Enter')
   })
   await test('overflowing tabs keep the new active tab and window controls visible', async () => {
     for (let i = 0; i < 10; i++) document.getElementById('btn-new-tab')!.click()
@@ -573,6 +691,27 @@ async function runRegressionTests() {
     await settle()
     assert(spawnCount === before + 1, 'cancelling folder selection created a terminal')
   })
+  await test('pending folder picker blocks duplicate dialogs and directory changes, then recovers after cancellation or failure', async () => {
+    const original = window.spark.pickFolder
+    const browse = document.querySelector<HTMLButtonElement>('[data-act="browse"]')!
+    const go = document.querySelector<HTMLButtonElement>('[data-act="go"]')!
+    const input = document.querySelector<HTMLInputElement>('#workspace-bar input')!
+    let finish: (value: string | null) => void = () => {}
+    let calls = 0
+    const before = spawnCount
+    window.spark.pickFolder = () => { calls++; return new Promise((resolve) => { finish = resolve }) }
+    try {
+      browse.click(); browse.click(); go.click()
+      assert(calls === 1 && input.disabled && go.disabled, 'folder picker allowed conflicting operations')
+      finish(null)
+      await settle()
+      assert(!input.disabled && !browse.disabled && spawnCount === before, 'cancelled picker did not release controls')
+      window.spark.pickFolder = async () => { throw new Error('picker unavailable') }
+      browse.click()
+      await settle()
+      assert(!browse.disabled && !document.getElementById('workspace-error')!.hidden, 'failed picker did not report or recover')
+    } finally { window.spark.pickFolder = original }
+  })
   await test('workspace spawn failure preserves the saved directory and removes its loading tab', async () => {
     const saved = localStorage.getItem('spark.cwd')
     const count = document.querySelectorAll('.tab').length
@@ -589,7 +728,88 @@ async function runRegressionTests() {
       assert(!document.getElementById('workspace-error')!.hidden && !input.disabled, 'failed spawn did not report or recover')
     } finally { failSpawn = false }
   })
+  await test('workspace persistence failures preserve a successful live change and stale saved directories are removed', async () => {
+    const saved = localStorage.getItem('spark.cwd')
+    const setItem = Storage.prototype.setItem
+    const manager = new WorkspaceManager(async () => 'audit-workspace')
+    try {
+      Storage.prototype.setItem = () => { throw new Error('storage denied') }
+      assert(await manager.apply('C:\\audit') === 'C:\\audit' && manager.current === 'C:\\audit', 'optional storage failure misreported the live workspace')
+      Storage.prototype.setItem = setItem
+      localStorage.setItem('spark.cwd', 'invalid')
+      const stale = new WorkspaceManager(async () => '')
+      const failure = await stale.initialize().then(() => '', (error: Error) => error.message)
+      assert(!!failure && stale.current === '' && localStorage.getItem('spark.cwd') === null, 'invalid saved workspace would fail on every startup')
+    } finally {
+      Storage.prototype.setItem = setItem
+      if (saved === null) localStorage.removeItem('spark.cwd')
+      else localStorage.setItem('spark.cwd', saved)
+    }
+  })
   await runImageInputTests(test, dataHandlers, writes)
+  await test('menus support centralized keyboard navigation, skip disabled items and restore previous focus', () => {
+    const input = document.querySelector<HTMLInputElement>('#workspace-bar input')!
+    input.focus()
+    let selected = ''
+    showMenu([
+      { label: 'disabled', disabled: true, action: () => { selected = 'disabled' } },
+      { label: 'first', action: () => { selected = 'first' } },
+      'separator',
+      { label: 'last', action: () => { selected = 'last' } }
+    ], 80, 80)
+    const pressMenu = (code: string) => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { code, bubbles: true, cancelable: true }))
+    assert(document.activeElement?.textContent === 'first', 'menu did not focus its first enabled item')
+    pressMenu('ArrowUp')
+    assert(document.activeElement?.textContent === 'last', 'menu did not wrap over disabled items')
+    pressMenu('Home')
+    assert(document.activeElement?.textContent === 'first', 'Home did not reach the first item')
+    pressMenu('End')
+    pressMenu('Enter')
+    assert(selected === 'last' && !document.querySelector('.context-menu'), 'Enter did not activate and dismiss the selected menu item')
+    assert(document.activeElement === input, 'menu action lost the previous input focus')
+    showMenu([{ label: 'cancel', action: () => {} }], 80, 80)
+    pressMenu('Escape')
+    assert(document.activeElement === input && !document.querySelector('.context-menu'), 'Escape did not dismiss menu and restore focus')
+    showMenu(Array.from({ length: 100 }, (_, i) => ({ label: `tab ${i}`, action: () => {} })), 80, 80)
+    pressMenu('End')
+    const menu = document.querySelector<HTMLElement>('.context-menu')!
+    const focused = document.activeElement!.getBoundingClientRect()
+    assert(menu.scrollTop > 0 && focused.bottom <= menu.getBoundingClientRect().bottom, 'keyboard-selected offscreen menu item was not revealed')
+    pressMenu('Escape')
+  })
+  await test('search follows tab changes, clears the old match and reports no results without leaking keys', async () => {
+    const oldHost = host.querySelector<HTMLElement>('.session-host:not([style*="display: none"])')!
+    const oldId = document.querySelector<HTMLElement>('.tab.active')!.dataset.id!
+    dataHandlers.get(oldId)!('\r\naudit-unique-match\r\n')
+    await settle()
+    oldHost.querySelector<HTMLTextAreaElement>('textarea')!.focus()
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
+    const input = document.querySelector<HTMLInputElement>('.findbar-input')!
+    input.value = 'audit-unique-match'
+    input.dispatchEvent(new Event('input'))
+    await settle()
+    const searchBounds = document.querySelector<HTMLElement>('.findbar')!.getBoundingClientRect()
+    assert(searchBounds.top >= document.getElementById('workspace-bar')!.getBoundingClientRect().bottom && searchBounds.bottom <= host.getBoundingClientRect().top, 'search overlays workspace controls or terminal output')
+    assert(!!oldHost.querySelector('.xterm-selection div'), 'search did not select its match')
+    document.getElementById('btn-new-tab')!.click()
+    await settle()
+    assert(!oldHost.querySelector('.xterm-selection div') && !oldHost.querySelector('.xterm-decoration'), 'old tab retained search highlights')
+    assert(document.querySelector('.findbar-status')!.textContent === '无匹配', 'new tab retained the previous search result')
+    const newId = document.querySelector<HTMLElement>('.tab.active')!.dataset.id!
+    dataHandlers.get(newId)!('audit-unique-match\r\n')
+    await settle()
+    input.dispatchEvent(new Event('input'))
+    await settle()
+    assert(!input.hasAttribute('aria-invalid'), 'new tab was not searched')
+    input.value = ''
+    input.dispatchEvent(new Event('input'))
+    await settle()
+    assert(!host.querySelector('.xterm-selection div') && document.querySelector('.findbar-status')!.textContent === '', 'empty query retained the previous result')
+    const button = document.querySelector<HTMLButtonElement>('.findbar [data-act="next"]')!
+    button.focus()
+    button.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', bubbles: true, cancelable: true }))
+    assert(document.querySelector<HTMLElement>('.findbar')!.style.display === 'none', 'Escape only worked inside the search text field')
+  })
   await test('settings follow their anchor when the window layout changes', () => {
     const button = document.getElementById('btn-settings')!
     button.click()
@@ -605,6 +825,62 @@ async function runRegressionTests() {
       button.click()
     }
   })
+  await test('settings Escape restores input focus without leaking to the terminal', () => {
+    const input = document.querySelector<HTMLInputElement>('#workspace-bar input')!
+    const start = writes.length
+    input.focus()
+    document.getElementById('btn-settings')!.click()
+    const slider = document.querySelector<HTMLInputElement>('.settings-slider')!
+    assert(document.activeElement === slider && slider.getAttribute('aria-label') === '字号', 'settings did not focus its labelled control')
+    slider.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', bubbles: true, cancelable: true }))
+    assert(document.querySelector<HTMLElement>('.settings-panel')!.style.display === 'none' && document.activeElement === input, 'Escape did not dismiss settings and restore focus')
+    assert(writes.length === start, 'settings Escape leaked into PTY')
+  })
+  await test('context search reopens the existing findbar with the new selected text', () => {
+    bus.emit('search:toggle', { needle: 'first query' })
+    bus.emit('search:toggle', { needle: 'second query' })
+    const input = document.querySelector<HTMLInputElement>('.findbar-input')!
+    assert(document.querySelector<HTMLElement>('.findbar')!.style.display !== 'none' && input.value === 'second query' && document.activeElement === input, 'context search toggled closed or retained the old query')
+    input.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', bubbles: true, cancelable: true }))
+  })
+  await test('manual interrupt after an application draft paste prevents deferred Enter and retains the draft', async () => {
+    const term = new Terminal({ allowProposedApi: true })
+    const sent: string[] = []
+    const input = new SessionInput(term, (text) => sent.push(text), () => true, () => {}, () => {})
+    try {
+      input.enable(true)
+      const editor = [...document.querySelectorAll<HTMLTextAreaElement>('.input-editor textarea')].at(-1)!
+      editor.value = 'pending command'
+      editor.closest('.input-editor')!.querySelector<HTMLButtonElement>('.input-editor-send')!.click()
+      await settle()
+      term.input('\x03', true)
+      await new Promise((resolve) => setTimeout(resolve, 280))
+      assert(!sent.includes('\r') && editor.value === 'pending command' && !editor.readOnly, 'interrupt was followed by submission or draft loss')
+    } finally { input.dispose(); term.dispose() }
+  })
+  await test('send button restores composer focus after completion but never steals focus from another input', async () => {
+    let finish: (value: boolean) => void = () => {}
+    const editor = new InputEditor(() => new Promise((resolve) => { finish = resolve }), () => {})
+    document.body.append(editor.element)
+    editor.show(true)
+    const button = editor.element.querySelector<HTMLButtonElement>('.input-editor-send')!
+    try {
+      editor.textarea.value = 'first'
+      button.focus(); button.click()
+      await settle()
+      finish(true)
+      await settle()
+      assert(document.activeElement === editor.textarea && editor.textarea.value === '', 'send button lost the composer focus')
+      editor.textarea.value = 'second'
+      button.focus(); button.click()
+      await settle()
+      const workspace = document.querySelector<HTMLInputElement>('#workspace-bar input')!
+      workspace.focus()
+      finish(false)
+      await settle()
+      assert(document.activeElement === workspace && editor.textarea.value === 'second', 'completion stole focus or lost a failed draft')
+    } finally { finish(false); editor.dispose() }
+  })
   await test('closing search restores the active local draft instead of sending subsequent keys into the terminal', async () => {
     const activeText = host.querySelector<HTMLTextAreaElement>('.session-host:not([style*="display: none"]) textarea')!
     activeText.focus()
@@ -616,6 +892,38 @@ async function runRegressionTests() {
     const search = document.querySelector<HTMLInputElement>('.findbar-input')!
     search.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', bubbles: true, cancelable: true }))
     assert(document.activeElement === editor && editor.value === '保留的草稿', 'search close moved typing out of the local draft')
+  })
+  await test('pack feedback cancels without touching another tab, releases its controls and reports manual interruption outside terminal output', async () => {
+    document.getElementById('btn-new-tab')!.click()
+    await settle()
+    const originalTab = document.querySelector<HTMLElement>('.tab.active')!
+    const originalHost = host.querySelector<HTMLElement>('.session-host:not([style*="display: none"])')!
+    const select = document.getElementById('pack-select') as HTMLSelectElement
+    const launch = document.getElementById('pack-launch') as HTMLButtonElement
+    select.value = BUILTIN_PACKS[0].id
+    const start = writes.length
+    launch.click()
+    const feedback = document.querySelector<HTMLElement>('.operation-feedback')!
+    assert(!feedback.hidden && select.disabled && launch.disabled && feedback.textContent!.includes('取消'), 'pending pack has no cancellable feedback or permits duplicate launch')
+    document.getElementById('btn-new-tab')!.click()
+    await settle()
+    const current = document.querySelector<HTMLElement>('.tab.active')!
+    feedback.querySelector<HTMLButtonElement>('button')!.click()
+    await settle()
+    assert(writes.length === start && current.classList.contains('active') && !launch.disabled && !select.disabled, 'cancellation wrote input, stole active tab or left controls locked')
+    assert(feedback.textContent!.includes('已停止') && feedback.textContent!.includes('关闭'), 'cancel did not finish feedback')
+    assert(!document.getElementById('workspace-bar')!.hidden, 'cancelled pack hid the workspace controls')
+    originalTab.click()
+    await settle()
+    launch.click()
+    originalHost.querySelector<HTMLTextAreaElement>('textarea')!.focus()
+    originalHost.querySelector<HTMLTextAreaElement>('textarea')!.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true }))
+    await settle()
+    assert(!launch.disabled && feedback.classList.contains('error') && feedback.textContent!.includes('手动输入'), 'shortcut input did not stop automatic injection or report its reason')
+    assert(!document.getElementById('workspace-bar')!.hidden, 'failed pack hid the workspace controls')
+    assert(!originalHost.querySelector('.xterm-rows')!.textContent!.includes('内容包'), 'UI failure was written into terminal output')
+    feedback.querySelector<HTMLButtonElement>('button')!.click()
+    assert(feedback.hidden, 'completed operation cannot be dismissed')
   })
   await test('closing the final terminal during rename clears tabs and permits opening a replacement', async () => {
     while (document.querySelectorAll('.tab:not(.ghost)').length > 1) {

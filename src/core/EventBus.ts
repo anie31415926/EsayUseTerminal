@@ -37,11 +37,14 @@ export interface AppEvents {
   'zoom:changed':       { factor: number }
   'term:resize':        { id: string; cols: number; rows: number }
   'theme:changed':      { id: string }
+  'layout:changing':    Record<string, never>
+  'viewport:scroll-intent': { host: HTMLElement }
   'search:toggle':      { needle?: string }
   'tabs:reorder':       { ids: string[] }
   'tabs:list-request':  Record<string, never>
   /** 请求重命名标签；id 省略时作用于当前激活标签（F2 / 菜单触发） */
   'tab:rename-request': { id?: string }
+  'gemini:model-changed': { model: string }
 }
 
 export const bus = new EventBus<AppEvents>()

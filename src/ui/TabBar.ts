@@ -330,7 +330,7 @@ export class TabBar {
     ]
     input.addEventListener('blur', () => this.finishRename(id, true))
 
-    input.focus()
+    input.focus({ preventScroll: true })
     input.select()
   }
 

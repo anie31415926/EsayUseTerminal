@@ -21,6 +21,9 @@ export function showMenu(entries: MenuEntry[], x: number, y: number) {
 
   const menu = document.createElement('div')
   menu.className = 'context-menu'
+  menu.setAttribute('role', 'menu')
+  menu.tabIndex = -1
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   menu.style.visibility = 'hidden'
   menu.style.left = '0px'
   menu.style.top = '0px'
@@ -33,6 +36,8 @@ export function showMenu(entries: MenuEntry[], x: number, y: number) {
       continue
     }
     const btn = document.createElement('button')
+    btn.setAttribute('role', 'menuitem')
+    btn.tabIndex = -1
     const label = document.createElement('span')
     label.textContent = entry.label
     btn.appendChild(label)
@@ -59,22 +64,46 @@ export function showMenu(entries: MenuEntry[], x: number, y: number) {
   menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - h - 8))}px`
   menu.style.visibility = ''
 
-  function close() {
+  const buttons = [...menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
+  const move = (index: number) => {
+    const button = buttons[(index + buttons.length) % buttons.length]
+    if (!button) return
+    button.focus({ preventScroll: true })
+    const item = button.getBoundingClientRect()
+    const bounds = menu.getBoundingClientRect()
+    if (item.top < bounds.top + 4) menu.scrollTop += item.top - bounds.top - 4
+    else if (item.bottom > bounds.bottom - 4) menu.scrollTop += item.bottom - bounds.bottom + 4
+  }
+  function close(restoreFocus = true) {
+    const ownedFocus = menu.contains(document.activeElement)
     menu.remove()
-    unregisterClose()
+    unregister.forEach((off) => off())
     if (closePreviousMenu === close) closePreviousMenu = undefined
     document.removeEventListener('mousedown', onDoc, true)
-    window.removeEventListener('resize', close)
-    window.removeEventListener('blur', close)
+    window.removeEventListener('resize', onResize)
+    window.removeEventListener('blur', onBlur)
+    if (restoreFocus && ownedFocus && previousFocus?.isConnected) previousFocus.focus({ preventScroll: true })
   }
   function onDoc(ev: MouseEvent) {
-    if (!menu.contains(ev.target as Node)) close()
+    if (!menu.contains(ev.target as Node)) close(false)
   }
-  const unregisterClose = registerShortcut('menu.close', { run: close, allowInEditable: true, priority: 100 })
+  const onResize = () => close()
+  const onBlur = () => close(false)
+  const options = { allowInEditable: true, priority: 100, when: () => menu.contains(document.activeElement) }
+  const unregister = [
+    registerShortcut('menu.close', { ...options, run: () => close() }),
+    registerShortcut('menu.next', { ...options, run: () => move(buttons.indexOf(document.activeElement as HTMLButtonElement) + 1) }),
+    registerShortcut('menu.previous', { ...options, run: () => move(buttons.indexOf(document.activeElement as HTMLButtonElement) - 1) }),
+    registerShortcut('menu.first', { ...options, run: () => move(0) }),
+    registerShortcut('menu.last', { ...options, run: () => move(buttons.length - 1) }),
+    registerShortcut('menu.activate', { ...options, repeat: false, run: () => (document.activeElement as HTMLButtonElement)?.click() })
+  ]
   closePreviousMenu = close
   document.addEventListener('mousedown', onDoc, true)
-  window.addEventListener('resize', close)
-  window.addEventListener('blur', close)
+  window.addEventListener('resize', onResize)
+  window.addEventListener('blur', onBlur)
+  if (buttons.length) move(0)
+  else menu.focus({ preventScroll: true })
 
   return close
 }
@@ -106,12 +135,7 @@ export function attachContextMenu(
       {
         label: '粘贴',
         shortcut: shortcutLabel('terminal.paste'),
-        action: async () => {
-          try {
-            const text = await navigator.clipboard.readText()
-            if (text) session.term.paste(text)
-          } catch { /* 剪贴板不可用时忽略 */ }
-        }
+        action: () => { void session.pasteFromClipboard() }
       },
       {
         label: '查找',

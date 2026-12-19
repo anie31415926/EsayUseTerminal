@@ -14,6 +14,8 @@ export const bindings = {
   'tab.select': Array.from({ length: 9 }, (_, i) => mod(`Digit${i + 1}`)),
   'tab.list': [mod('KeyA', true)],
   'search.toggle': [mod('KeyF')],
+  'messages.toggle': [mod('KeyJ', true)],
+  'messages.select': [{ code: 'Enter' }],
   'zoom.in': [mod('Equal'), mod('Equal', true), mod('NumpadAdd')],
   'zoom.out': [mod('Minus'), mod('NumpadSubtract')],
   'zoom.reset': [mod('Digit0'), mod('Numpad0')],
@@ -34,10 +36,19 @@ export const bindings = {
   'rename.confirm': [{ code: 'Enter' }],
   'rename.cancel': [{ code: 'Escape' }],
   'workspace.save': [{ code: 'Enter' }],
+  'workspace.toggle': [ctrl('KeyB', true)],
   'pack.launch': [{ code: 'Enter' }],
   'menu.close': [{ code: 'Escape' }],
+  'menu.next': [{ code: 'ArrowDown' }],
+  'menu.previous': [{ code: 'ArrowUp' }],
+  'menu.first': [{ code: 'Home' }],
+  'menu.last': [{ code: 'End' }],
+  'menu.activate': [{ code: 'Enter' }, { code: 'Space' }],
   'shortcuts.toggle': [{ code: 'F1' }],
-  'shortcuts.close': [{ code: 'Escape' }]
+  'shortcuts.close': [{ code: 'Escape' }],
+  'settings.close': [{ code: 'Escape' }],
+  'gemini.toggle': [mod('KeyG', true)],
+  'gemini.close': [{ code: 'Escape' }]
 } satisfies Record<string, readonly KeyBinding[]>
 
 export type ShortcutCommand = keyof typeof bindings
@@ -69,9 +80,11 @@ export const shortcutDescriptions: Record<ShortcutCommand, ShortcutDescription> 
   'tab.select': { label: '切换到对应标签（9 为最后一个）', group: '标签', scope: '窗口内' },
   'tab.list': { label: '显示全部标签', group: '标签', scope: '窗口内' },
   'search.toggle': { label: '打开 / 关闭查找', group: '查找', scope: '窗口内' },
+  'messages.toggle': { label: '打开 / 关闭已发送消息', group: '查找', scope: '窗口内' },
+  'messages.select': { label: '跳到匹配的消息', group: '查找', scope: '消息搜索框' },
   'search.next': { label: '下一个匹配', group: '查找', scope: '查找输入框' },
   'search.previous': { label: '上一个匹配', group: '查找', scope: '查找输入框' },
-  'search.close': { label: '关闭查找', group: '查找', scope: '查找输入框' },
+  'search.close': { label: '关闭查找', group: '查找', scope: '查找栏内' },
   'zoom.in': { label: '放大字体', group: '显示', scope: '窗口内' },
   'zoom.out': { label: '缩小字体', group: '显示', scope: '窗口内' },
   'zoom.reset': { label: '复位字体缩放', group: '显示', scope: '窗口内' },
@@ -89,10 +102,19 @@ export const shortcutDescriptions: Record<ShortcutCommand, ShortcutDescription> 
   'rename.confirm': { label: '确认重命名', group: '表单与面板', scope: '标签名称输入框' },
   'rename.cancel': { label: '取消重命名', group: '表单与面板', scope: '标签名称输入框' },
   'workspace.save': { label: '应用工作区并打开终端', group: '表单与面板', scope: '工作区路径输入框' },
+  'workspace.toggle': { label: '展开 / 收起工作区与内容包', group: '表单与面板', scope: '窗口内' },
   'pack.launch': { label: '启动所选内容包', group: '表单与面板', scope: '内容包选择框' },
   'menu.close': { label: '关闭右键菜单', group: '表单与面板', scope: '右键菜单打开时' },
+  'menu.next': { label: '下一个菜单项', group: '表单与面板', scope: '菜单内' },
+  'menu.previous': { label: '上一个菜单项', group: '表单与面板', scope: '菜单内' },
+  'menu.first': { label: '第一个菜单项', group: '表单与面板', scope: '菜单内' },
+  'menu.last': { label: '最后一个菜单项', group: '表单与面板', scope: '菜单内' },
+  'menu.activate': { label: '执行菜单项', group: '表单与面板', scope: '菜单内' },
   'shortcuts.toggle': { label: '打开 / 关闭快捷键列表', group: '表单与面板', scope: '窗口内' },
-  'shortcuts.close': { label: '关闭快捷键列表', group: '表单与面板', scope: '快捷键列表打开时' }
+  'shortcuts.close': { label: '关闭快捷键列表', group: '表单与面板', scope: '快捷键列表打开时' },
+  'settings.close': { label: '关闭设置面板', group: '表单与面板', scope: '设置面板内' },
+  'gemini.toggle': { label: '打开 / 关闭 Gemini 助手', group: '表单与面板', scope: '窗口内' },
+  'gemini.close': { label: '关闭 Gemini 助手', group: '表单与面板', scope: 'Gemini 助手内' }
 }
 
 export function listShortcuts() {
@@ -106,7 +128,7 @@ export function listShortcuts() {
 
 // Native editing and mouse gestures do not register keydown handlers.
 const nativeShortcuts = [
-  { command: 'native.input.paste', label: '粘贴文字或截图附件', group: '终端与输入', scope: '独立输入框', keys: ['Ctrl+V', 'Ctrl+Shift+V'] },
+  { command: 'native.input.paste', label: '粘贴文字、截图或视频', group: '终端与输入', scope: '独立输入框', keys: ['Ctrl+V', 'Ctrl+Shift+V'] },
   { command: 'native.input.newline', label: '草稿换行', group: '终端与输入', scope: '独立输入框', keys: ['Shift+Enter'] },
   { command: 'gesture.zoom', label: '缩放字体', group: '显示', scope: '终端区域', keys: ['Ctrl+鼠标滚轮'] }
 ]

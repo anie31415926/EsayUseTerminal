@@ -1,9 +1,18 @@
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import { resolve } from 'node:path'
+import { build } from 'esbuild'
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin()],
+    plugins: [externalizeDepsPlugin(), {
+      name: 'node-draft-editor',
+      async generateBundle() {
+        const result = await build({ entryPoints: ['electron/draftEditorHelper.ts'], bundle: true, write: false, platform: 'node', format: 'cjs', target: 'node20' })
+        this.emitFile({ type: 'asset', fileName: 'draft-editor.cjs', source: result.outputFiles[0].text })
+        const worker = await build({ entryPoints: ['electron/reviewRepairWorker.ts'], bundle: true, write: false, platform: 'node', format: 'cjs', target: 'node20' })
+        this.emitFile({ type: 'asset', fileName: 'review-repair-worker.cjs', source: worker.outputFiles[0].text })
+      }
+    }],
     build: {
       rollupOptions: {
         input: { index: resolve('electron/main.ts') }

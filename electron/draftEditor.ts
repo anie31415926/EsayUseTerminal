@@ -1,9 +1,12 @@
 import { app } from 'electron'
-import { createConnection, createServer, type Socket } from 'node:net'
+import { createServer, type Socket } from 'node:net'
 import { randomUUID } from 'node:crypto'
-import { readFile, writeFile } from 'node:fs/promises'
+import { mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { MAX_DRAFT_BYTES } from './draftEditorClient'
+export { runDraftEditorHelper } from './draftEditorClient'
 
-const maxBytes = 2 * 1024 * 1024
+const maxBytes = MAX_DRAFT_BYTES
 
 /** A session-local editor transport. Only text crosses IPC; the helper owns Codex's file. */
 export class DraftEditorBridge {
@@ -11,6 +14,7 @@ export class DraftEditorBridge {
   private server = createServer((socket) => this.accept(socket))
   private sockets = new Set<Socket>()
   private pending = new Map<string, Socket>()
+  private saving = new Map<string, { resolve: () => void; reject: (error: Error) => void }>()
   private disposed = false
 
   constructor(private onOpen: (request: { id: string; text: string }) => void, private onClose: (id: string) => void) {
@@ -24,12 +28,19 @@ export class DraftEditorBridge {
     let requestId = ''
     socket.setEncoding('utf8')
     socket.on('data', (data: string) => {
-      if (requestId) return
       buffer += data
       if (Buffer.byteLength(buffer) > maxBytes) { socket.destroy(); return }
       if (!buffer.includes('\n')) return
       try {
         const message: unknown = JSON.parse(buffer.slice(0, buffer.indexOf('\n')))
+        buffer = buffer.slice(buffer.indexOf('\n') + 1)
+        if (requestId) {
+          if (message && typeof message === 'object' && 'saved' in message && message.saved === true) {
+            this.saving.get(requestId)?.resolve()
+            this.saving.delete(requestId)
+          }
+          return
+        }
         if (!message || typeof message !== 'object' || !('text' in message) || typeof message.text !== 'string') throw new Error('Invalid draft')
         requestId = randomUUID()
         this.pending.set(requestId, socket)
@@ -39,7 +50,12 @@ export class DraftEditorBridge {
     socket.on('error', () => {})
     socket.on('close', () => {
       this.sockets.delete(socket)
-      if (requestId) { this.pending.delete(requestId); this.onClose(requestId) }
+      if (requestId) {
+        this.pending.delete(requestId)
+        this.saving.get(requestId)?.reject(new Error('Codex 草稿尚未保存，编辑进程已关闭'))
+        this.saving.delete(requestId)
+        this.onClose(requestId)
+      }
     })
   }
 
@@ -48,7 +64,10 @@ export class DraftEditorBridge {
     const socket = this.pending.get(id)
     if (!socket) throw new Error('编辑请求已结束')
     this.pending.delete(id)
-    socket.end(JSON.stringify({ text }) + '\n')
+    return new Promise<void>((resolve, reject) => {
+      this.saving.set(id, { resolve, reject })
+      socket.write(JSON.stringify({ text }) + '\n')
+    })
   }
 
   dispose() {
@@ -60,38 +79,18 @@ export class DraftEditorBridge {
   }
 }
 
-export function draftEditorEnvironment(): Record<string, string> {
-  const command = [process.execPath, ...(app.isPackaged ? [] : [app.getAppPath()]), '--spark-edit']
-  return { SPARK_CODEX_EDITOR: command.map((part) => `"${part}"`).join(' ') }
-}
+let launcher: string | undefined
 
-/** Launched by Codex as VISUAL; exiting returns the edited draft to its native composer. */
-export async function runDraftEditorHelper() {
-  const pipe = process.env.SPARK_DRAFT_PIPE
-  const file = process.argv.at(-1)
-  if (!pipe?.startsWith('\\\\.\\pipe\\spark-draft-') || !file || file === '--spark-edit') throw new Error('Missing draft editor context')
-  const seed = await readFile(file, 'utf8')
-  if (Buffer.byteLength(seed) > maxBytes / 2) throw new Error('Draft is too large')
-  const text = await new Promise<string | null>((resolve, reject) => {
-    const socket = createConnection(pipe)
-    let buffer = ''
-    let received = false
-    socket.setEncoding('utf8')
-    socket.on('connect', () => socket.write(JSON.stringify({ text: seed }) + '\n'))
-    socket.on('data', (data: string) => {
-      buffer += data
-      if (Buffer.byteLength(buffer) > maxBytes) { socket.destroy(new Error('Draft is too large')); return }
-      if (!buffer.includes('\n')) return
-      try {
-        const response = JSON.parse(buffer.slice(0, buffer.indexOf('\n')))
-        if (response.text !== null && typeof response.text !== 'string') throw new Error('Invalid edited draft')
-        received = true
-        resolve(response.text)
-        socket.end()
-      } catch (error) { reject(error); socket.destroy() }
-    })
-    socket.on('error', reject)
-    socket.on('close', () => { if (!received) reject(new Error('Draft editor closed')) })
-  })
-  if (text !== null) await writeFile(file, text, 'utf8')
+export function draftEditorEnvironment(): Record<string, string> {
+  if (!launcher) {
+    const directory = mkdtempSync(join(app.getPath('temp'), 'spark-draft-launcher-'))
+    launcher = join(directory, 'editor.cmd')
+    // Scope Node mode to the helper, never the terminal or its Codex child.
+    writeFileSync(launcher, '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"%SPARK_DRAFT_EXECUTABLE%" "%SPARK_DRAFT_HELPER%" --spark-edit %*\r\nexit /b %errorlevel%\r\n', 'ascii')
+    app.once('quit', () => { try { rmSync(launcher!); rmdirSync(directory) } catch { /* A closing child may still hold the wrapper. */ } })
+  }
+  return {
+    SPARK_CODEX_EDITOR: `"${launcher}"`, SPARK_DRAFT_EXECUTABLE: process.execPath,
+    SPARK_DRAFT_HELPER: join(app.getAppPath(), 'out', 'main', 'draft-editor.cjs')
+  }
 }

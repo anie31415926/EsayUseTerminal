@@ -13,7 +13,7 @@ function fixture(t) {
     mkdirSync(dirname(join(root, path)), { recursive: true })
     writeFileSync(join(root, path), content)
   }
-  for (const path of ['src/main.ts', 'electron/main.ts', 'scripts/launch.mjs', 'package.json', 'out/main/index.js', 'out/preload/index.cjs', 'out/renderer/index.html', 'out/renderer/assets/app.js']) put(path)
+  for (const path of ['src/main.ts', 'electron/main.ts', 'scripts/launch.mjs', 'package.json', 'out/main/index.js', 'out/main/draft-editor.cjs', 'out/main/review-repair-worker.cjs', 'out/preload/index.cjs', 'out/renderer/index.html', 'out/renderer/assets/app.js']) put(path)
   recordBuild(root)
   return { root, put }
 }
@@ -51,6 +51,13 @@ test('missing or corrupt cache and missing entry points require a rebuild', (t) 
   recordBuild(root)
   rmSync(join(root, 'out/preload/index.cjs'))
   assert.equal(isBuildCurrent(root), false)
+})
+
+test('a missing Node-only editor helper cannot reuse the startup cache', (t) => {
+  const { root } = fixture(t)
+  rmSync(join(root, 'out/main/draft-editor.cjs'))
+  assert.equal(isBuildCurrent(root), false)
+  assert.throws(() => recordBuild(root), /incomplete/)
 })
 
 test('changes during a build are not marked as current', (t) => {

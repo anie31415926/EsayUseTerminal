@@ -27,6 +27,8 @@ export interface InjectionPack {
   readyTimeoutMs?: number
   /** 要整段粘贴并发送的文本 */
   injectText?: string
+  /** Codex's external-editor protocol avoids Windows console paste truncation. */
+  inputTransport?: 'paste' | 'codex-editor'
   /** 注入文本后是否自动提交，默认 true */
   autoSubmit?: boolean
   /** Use a local draft editor with undo/redo before submitting text to the application. */

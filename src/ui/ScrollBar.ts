@@ -1,4 +1,5 @@
 import type { TerminalSession } from '../terminal/TerminalSession'
+import { bus } from '../core/EventBus'
 
 /**
  * 自定义右侧滚动条：
@@ -44,6 +45,7 @@ export class ScrollBar {
       e.preventDefault()
       if (!this.current) return
       if (e.deltaY === 0) return
+      bus.emit('viewport:scroll-intent', { host: this.current.host })
       // 正数向下（较新的内容），负数向上（历史内容）。
       const lines = Math.sign(e.deltaY) * Math.max(1, Math.round(Math.abs(e.deltaY) / 30))
       this.current.term.scrollLines(lines)
@@ -116,6 +118,7 @@ export class ScrollBar {
     this.stopDrag?.()
     this.update()
     const session = this.current
+    bus.emit('viewport:scroll-intent', { host: session.host })
     const buf = session.term.buffer.active
     const startLine = buf.viewportY
     const range = this.track.clientHeight - this.thumb.clientHeight
@@ -123,6 +126,8 @@ export class ScrollBar {
 
     const onMove = (ev: MouseEvent) => {
       if (this.current !== session || session.term.buffer.active !== buf) { onUp(); return }
+      // PTY output can capture a checkpoint between any two drag events.
+      bus.emit('viewport:scroll-intent', { host: session.host })
       const dy = ev.clientY - startClientY
       const lineDelta = (dy / range) * buf.baseY
       session.term.scrollToLine(Math.round(startLine + lineDelta))
@@ -144,6 +149,7 @@ export class ScrollBar {
 
   private jumpToTrackY(clientY: number) {
     if (!this.current) return
+    bus.emit('viewport:scroll-intent', { host: this.current.host })
     this.update()
     const rect = this.track.getBoundingClientRect()
     const buf = this.current.term.buffer.active

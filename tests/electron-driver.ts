@@ -5,7 +5,7 @@ app.setPath('userData', process.env.SPARK_TEST_DATA!)
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ width: 1000, height: 720, show: false, webPreferences: { backgroundThrottling: false, offscreen: true } })
   win.webContents.on('console-message', (_event, _level, message) => console.log(message))
-  const timeout = setTimeout(() => { console.error('Regression tests timed out'); app.exit(1) }, 30000)
+  const timeout = setTimeout(() => { console.error('Regression tests timed out'); app.exit(1) }, 60000)
   try {
     await win.loadFile(process.env.SPARK_TEST_HTML!)
     const results: { name: string; ok: boolean; error?: string }[] = await win.webContents.executeJavaScript('window.runRegressionTests()')

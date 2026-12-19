@@ -1,7 +1,8 @@
 import { registerInputShortcut } from '../shortcuts'
 import { shortcutLabel } from '../shortcuts/bindings'
-import { ImageAttachments } from './ImageAttachments'
+import { DraftAttachments } from './DraftAttachments'
 import type { ImageAttachment, InputDraft } from '../shared/images'
+import { prepareLayoutChange } from '../core/LayoutChanges'
 
 let nextId = 0
 
@@ -10,14 +11,15 @@ export class InputEditor {
   readonly element = document.createElement('div')
   readonly textarea = document.createElement('textarea')
   private submitButton = document.createElement('button')
+  private terminalButton = document.createElement('button')
   private unregister: () => void
   private submitting = false
   private disposed = false
   private error = document.createElement('div')
-  private images: ImageAttachments
+  private attachments: DraftAttachments
 
   constructor(private send: (draft: InputDraft) => Promise<boolean>, onTerminal: () => void) {
-    this.images = new ImageAttachments((message) => this.showError(message), () => { this.error.hidden = true })
+    this.attachments = new DraftAttachments((message) => this.showError(message), () => { prepareLayoutChange(); this.error.hidden = true })
     this.element.className = 'input-editor'
     this.element.hidden = true
     this.textarea.className = 'input-editor-text'
@@ -29,7 +31,7 @@ export class InputEditor {
     this.submitButton.textContent = '发送'
     this.submitButton.title = shortcutLabel('input.submit')
     this.submitButton.addEventListener('click', () => { void this.submit() })
-    const terminal = document.createElement('button')
+    const terminal = this.terminalButton
     terminal.className = 'input-editor-terminal'
     terminal.textContent = '终端输入'
     terminal.title = shortcutLabel('input.toggle')
@@ -40,10 +42,10 @@ export class InputEditor {
     this.error.className = 'input-editor-error'
     this.error.setAttribute('role', 'status')
     this.error.hidden = true
-    this.element.append(this.images.element, this.textarea, actions)
+    this.element.append(this.attachments.element, this.textarea, actions)
     this.element.append(this.error)
-    this.textarea.addEventListener('paste', (event) => this.images.handlePaste(event))
-    this.textarea.addEventListener('input', () => { this.error.hidden = true })
+    this.textarea.addEventListener('paste', (event) => this.attachments.handlePaste(event))
+    this.textarea.addEventListener('input', () => { if (!this.error.hidden) { prepareLayoutChange(); this.error.hidden = true } })
     const instance = `editor-${++nextId}`
     const handlers = [
       registerInputShortcut('input.submit', this.textarea, () => { void this.submit() }, instance),
@@ -53,20 +55,25 @@ export class InputEditor {
   }
 
   private async submit() {
-    if (this.submitting || this.disposed || (!this.textarea.value.trim() && !this.images.items.length && !this.images.loading)) return
+    if (this.submitting || this.disposed || (!this.textarea.value.trim() && !this.attachments.items.length && !this.attachments.loading)) return
+    const ownedFocus = this.element.contains(document.activeElement)
     this.submitting = true
+    this.element.setAttribute('aria-busy', 'true')
+    this.submitButton.textContent = '发送中…'
+    this.terminalButton.disabled = true
     this.textarea.readOnly = true
     this.submitButton.disabled = true
-    this.images.setDisabled(true)
+    this.attachments.setDisabled(true)
+    prepareLayoutChange()
     this.error.hidden = true
     try {
-      await this.images.ready()
+      await this.attachments.ready()
       if (this.disposed) return
-      if (!this.textarea.value.trim() && !this.images.items.length) return
-      if (await this.send({ text: this.textarea.value, images: [...this.images.items] }) && !this.disposed) {
+      if (!this.textarea.value.trim() && !this.attachments.items.length) return
+      if (await this.send({ text: this.textarea.value, attachments: [...this.attachments.items] }) && !this.disposed) {
         // Assigning value starts a fresh edit history; sent drafts cannot be undone into the next prompt.
         this.textarea.value = ''
-        this.images.clear()
+        this.attachments.clear()
       } else if (!this.disposed) {
         this.showError('暂时无法发送，内容已保留')
       }
@@ -76,17 +83,22 @@ export class InputEditor {
       }
     } finally {
       this.submitting = false
+      this.element.removeAttribute('aria-busy')
+      this.submitButton.textContent = '发送'
+      this.terminalButton.disabled = false
       this.textarea.readOnly = false
       this.submitButton.disabled = false
-      this.images.setDisabled(false)
-      if (!this.disposed && !this.element.hidden && this.element.contains(document.activeElement)) this.focus()
+      this.attachments.setDisabled(false)
+      const focusLostToDisabledButton = ownedFocus && document.activeElement === document.body
+      if (!this.disposed && !this.element.hidden && (this.element.contains(document.activeElement) || focusLostToDisabledButton)) this.focus()
     }
   }
 
-  showError(message: string) { this.error.textContent = message; this.error.hidden = false }
-  addImage(image: ImageAttachment) { this.images.add(image) }
+  showError(message: string) { prepareLayoutChange(); this.error.textContent = message; this.error.hidden = false }
+  addImage(image: ImageAttachment) { this.attachments.add(image) }
 
-  show(visible: boolean) { this.element.hidden = !visible }
+  get isSubmitting() { return this.submitting }
+  show(visible: boolean) { prepareLayoutChange(); this.element.hidden = !visible; this.attachments.setVisible(visible) }
   focus() { this.textarea.focus({ preventScroll: true }) }
   hasFocus() { return document.activeElement === this.textarea }
   undo() { if (this.hasFocus() && !this.submitting) document.execCommand('undo') }
@@ -95,7 +107,7 @@ export class InputEditor {
   dispose() {
     this.disposed = true
     this.unregister()
-    this.images.dispose()
+    this.attachments.dispose()
     this.element.remove()
   }
 }

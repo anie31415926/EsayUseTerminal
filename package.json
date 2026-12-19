@@ -1,6 +1,6 @@
 {
   "name": "spark-terminal",
-  "version": "0.1.12",
+  "version": "0.1.24",
   "description": "A lightweight, youthful, extensible terminal emulator built on Electron + xterm.js + node-pty.",
   "main": "out/main/index.js",
   "type": "module",
@@ -9,9 +9,13 @@
     "build": "node scripts/build.mjs",
     "preview": "electron-vite preview",
     "start": "node scripts/launch.mjs",
+    "manager": "node scripts/launch.mjs --manager --silent",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "test": "node --test tests/startup-cache.test.mjs && node tests/run-regressions.mjs",
+    "test": "node --test tests/startup-cache.test.mjs tests/window-startup.test.mjs tests/process-cleanup.test.mjs tests/application-shutdown.test.mjs tests/preferences.test.mjs tests/codex-test-home.test.mjs tests/instances.test.mjs tests/review-monitor.test.mjs tests/review-automation.test.mjs tests/review-repair.test.mjs tests/review-dispatch.test.mjs tests/draft-editor.test.mjs tests/gemini.test.mjs && node tests/run-regressions.mjs",
+    "test:review-repair": "node --test tests/review-automation.test.mjs tests/review-repair.test.mjs && node tests/review-repair-codex.mjs && node tests/review-repair-window.mjs",
+    "test:review-dispatch": "node --test tests/review-dispatch.test.mjs && node tests/review-dispatch-window.mjs",
+    "test:manager": "node scripts/build.mjs && node --test tests/instances.test.mjs && node tests/instance-manager-e2e.mjs",
     "test:native": "node tests/run-regressions.mjs --native",
     "dist": "node scripts/build.mjs && electron-builder"
   },
@@ -33,19 +37,27 @@
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-search": "^0.15.0",
     "@xterm/addon-web-links": "^0.11.0",
-    "@xterm/addon-webgl": "^0.19.0",
     "@xterm/xterm": "^5.5.0",
+    "koffi": "^2.14.1",
+    "lucide": "^0.468.0",
     "node-pty": "^1.0.0"
   },
   "build": {
     "appId": "com.sparkterminal.app",
     "productName": "SparkTerminal",
     "npmRebuild": false,
-    "directories": { "output": "dist" },
-    "files": ["out/**/*", "build/icon.*"],
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "out/**/*",
+      "build/icon.*"
+    ],
     "win": {
       "icon": "build/icon.ico",
-      "target": ["nsis"]
+      "target": [
+        "nsis"
+      ]
     },
     "nsis": {
       "oneClick": false,

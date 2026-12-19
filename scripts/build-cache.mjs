@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { join, relative } from 'node:path'
 import process from 'node:process'
 
-const entries = ['out/main/index.js', 'out/preload/index.cjs', 'out/renderer/index.html']
+const entries = ['out/main/index.js', 'out/main/draft-editor.cjs', 'out/main/review-repair-worker.cjs', 'out/preload/index.cjs', 'out/renderer/index.html']
 const cacheFile = 'out/.startup-cache.json'
 
 function snapshot(root, paths) {

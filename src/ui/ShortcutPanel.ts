@@ -1,5 +1,6 @@
 import { listShortcuts, shortcutLabel } from '../shortcuts/bindings'
 import { registerShortcut } from '../shortcuts'
+import { prepareLayoutChange } from '../core/LayoutChanges'
 
 export class ShortcutPanel {
   private dialog = document.createElement('dialog')
@@ -62,8 +63,9 @@ export class ShortcutPanel {
     else {
       this.filter.value = ''
       this.render()
+      prepareLayoutChange()
       this.dialog.showModal()
-      this.filter.focus()
+      this.filter.focus({ preventScroll: true })
     }
   }
 
@@ -108,7 +110,7 @@ export class ShortcutPanel {
     this.empty.hidden = rows.length > 0
   }
 
-  close() { this.dialog.close() }
+  close() { prepareLayoutChange(); this.dialog.close() }
 
   dispose() {
     this.close()

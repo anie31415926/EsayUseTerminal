@@ -3,6 +3,7 @@
  * 新增主题 = 在 core/themes.ts 的 THEMES 里加一条即可，业务代码零改动。
  */
 import { THEMES, THEME_KEY } from './themes'
+import { preferences } from './preferences'
 
 const VALID_VAR = /^--[a-z0-9-]+$/
 
@@ -27,7 +28,7 @@ export class ThemeManager {
   constructor() {
     // 恢复上次选择的主题
     try {
-      const saved = localStorage.getItem(THEME_KEY)
+      const saved = preferences.getItem(THEME_KEY)
       const found = saved ? THEMES.find((t) => t.id === saved) : undefined
       if (found) this.current = found
     } catch { /* 无痕模式忽略 */ }
@@ -49,7 +50,7 @@ export class ThemeManager {
     // 窗口原生底色同步，避免缩放/弹窗闪白
     window.spark?.window?.setBg?.(theme.xterm.background)
     // 已打开的 xterm 实例换色（旧实例的主题是构造时写入的）
-    try { localStorage.setItem(THEME_KEY, theme.id) } catch { /* 忽略 */ }
+    try { preferences.setItem(THEME_KEY, theme.id) } catch { /* 忽略 */ }
   }
 
   applyById(id: string): Theme | undefined {

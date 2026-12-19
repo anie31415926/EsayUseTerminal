@@ -5,19 +5,25 @@ import { TabBar } from './ui/TabBar'
 import { StatusBar } from './ui/StatusBar'
 import { SettingsPanel } from './ui/SettingsPanel'
 import { ShortcutPanel } from './ui/ShortcutPanel'
+import { GeminiAssistantPanel } from './ui/GeminiAssistantPanel'
 import { shortcutLabel } from './shortcuts/bindings'
 import { FindBox } from './ui/FindBox'
 import { WorkspaceBar } from './ui/WorkspaceBar'
+import { WorkspaceToolbar } from './ui/WorkspaceToolbar'
 import { WorkspaceManager } from './core/WorkspaceManager'
 import { PackBar } from './ui/PackBar'
-import { launchPack } from './presets/launch'
-import { BUILTIN_PACKS } from './presets/builtin'
+import { launchPack, type PackLaunchOptions } from './presets/launch'
+import { LIBRARY_KEY, libraryPacks } from './presets/library'
+import { preferences } from './core/preferences'
 import { attachContextMenu } from './ui/ContextMenu'
 import { ScrollBar } from './ui/ScrollBar'
+import { MessageNavigator } from './ui/MessageNavigator'
 import { themeManager } from './core/ThemeManager'
 import { bus } from './core/EventBus'
 import { shortcuts } from './shortcuts'
 import { registerAppShortcuts } from './shortcuts/registerAppShortcuts'
+import { registerShortcut } from './shortcuts'
+import { InstanceAgent } from './manager/InstanceAgent'
 
 function shellName(full: string): string {
   return full.split(/[\\/]/).pop() ?? full
@@ -26,19 +32,30 @@ function shellName(full: string): string {
 async function main() {
   try {
     themeManager.apply(themeManager.current)
+    const boot = await window.spark.instances.boot()
+    if (boot.manager) {
+      const { mountInstanceManager } = await import('./manager/InstanceManager')
+      mountInstanceManager()
+      window.spark.startup?.ready()
+      return
+    }
 
     const host = document.getElementById('terminal-host')!
     const controller = new TerminalController(host)
     let shellPath = ''
-    const workspace = new WorkspaceManager((cwd) => controller.create(shellPath, cwd))
+    const workspace = new WorkspaceManager((cwd) => controller.create(shellPath, cwd), boot.config.cwd || undefined)
+    const agent = new InstanceAgent(controller, () => workspace.current)
+    window.addEventListener('unload', () => agent.dispose(), { once: true })
     const detachShortcuts = shortcuts.attach(window)
     const unregisterShortcuts = registerAppShortcuts(controller, () => {
       void controller.create(shellPath, workspace.current || undefined)
     })
     window.addEventListener('unload', () => { unregisterShortcuts(); detachShortcuts() }, { once: true })
 
-    new TitleBar()
+    const titleBar = new TitleBar(boot)
+    window.addEventListener('unload', () => titleBar.dispose(), { once: true })
     const findBox = new FindBox()
+    window.addEventListener('unload', () => findBox.dispose(), { once: true })
     const statusBar = new StatusBar()
     const shortcutPanel = new ShortcutPanel()
     const shortcutButton = document.getElementById('btn-shortcuts')!
@@ -46,7 +63,10 @@ async function main() {
     shortcutButton.onclick = () => shortcutPanel.toggle()
     window.addEventListener('unload', () => shortcutPanel.dispose(), { once: true })
 
-    const workspaceBar = new WorkspaceBar((cwd) => workspace.apply(cwd), workspace.current)
+    const workspaceToolbar = new WorkspaceToolbar()
+    window.addEventListener('unload', () => workspaceToolbar.dispose(), { once: true })
+    const workspaceBar = new WorkspaceBar((cwd) => workspace.apply(cwd), workspace.current, () => workspaceToolbar.setCollapsed(false))
+    window.addEventListener('unload', () => workspaceBar.dispose(), { once: true })
     try { await workspace.initialize() }
     catch (error) { workspaceBar.showError(error) }
 
@@ -55,7 +75,26 @@ async function main() {
       setFontSize: (n) => controller.active()?.setFontSize(n),
       onOpenShortcuts: () => shortcutPanel.toggle()
     })
-    statusBar.bind(() => settings.toggle(document.getElementById('btn-settings')!))
+    const geminiPanel = new GeminiAssistantPanel({
+      insertToTerminal: (command, execute = false) => {
+        const active = controller.active()
+        if (!active || active.isExited()) return
+        active.term.paste(command)
+        if (execute) window.spark.write(active.ptyId, '\r')
+        active.focus()
+      },
+      onModelChanged: (model) => statusBar.setGeminiModel(model)
+    })
+    window.addEventListener('unload', () => geminiPanel.dispose(), { once: true })
+    statusBar.setGeminiModel(geminiPanel.getModel())
+    bus.on('gemini:model-changed', ({ model }) => statusBar.setGeminiModel(model))
+    const offGeminiToggle = registerShortcut('gemini.toggle', {
+      allowInEditable: true,
+      repeat: false,
+      run: () => geminiPanel.toggle(document.getElementById('btn-gemini') ?? undefined)
+    })
+    window.addEventListener('unload', () => offGeminiToggle(), { once: true })
+    statusBar.bind(() => settings.toggle(document.getElementById('btn-settings')!), () => geminiPanel.toggle(document.getElementById('btn-gemini') ?? undefined))
 
     new TabBar({
       onClickTab: (id) => controller.activate(id),
@@ -65,15 +104,21 @@ async function main() {
 
     // 会话切换：滚动条重绑 + 状态栏缩放显示同步
     const scrollBar = new ScrollBar(host)
+    const messages = new MessageNavigator(host)
+    window.addEventListener('unload', () => messages.dispose(), { once: true })
     bus.on('session:active', ({ id }) => {
       const s = controller.all().find((x) => x.ptyId === id)
       if (s) {
+        messages.setSession(s)
         findBox.setSession(s)
         scrollBar.bind(s)
         statusBar.setZoom(s.getZoom())
         statusBar.setDim(s.term.cols, s.term.rows)
         statusBar.setShell(shellName(s.shellPath || 'shell'))
       } else {
+        messages.setSession(null)
+        findBox.setSession(null)
+        scrollBar.unbind()
         statusBar.setShell('\u2014')
         statusBar.setDim(0, 0)
         statusBar.setZoom(1)
@@ -95,27 +140,37 @@ async function main() {
       shellPath = legacy?.trim().split(/\r?\n/)[0] ?? ''
     }
 
-    // 内容包：新建终端，等待输入就绪后自动启动、注入并发送。
-    new PackBar((pack) => void launchPack(controller, shellPath, pack, workspace.current))
+    // Content packs use the selected terminal; only an empty window needs a new session.
+    const packBar = new PackBar(async (pack, options, startup) => {
+      const origin = controller.active()
+      const run = (options: PackLaunchOptions) => launchPack(controller, shellPath, pack, workspace.current, options)
+      const result = await (startup ? agent.initialize(pack, run, options) : run(options))
+      if (result === 'success' && pack.injectText && pack.autoSubmit !== false && workspaceBar.canCollapse && (!origin || controller.active() === origin)) workspaceToolbar.setCollapsed(true)
+      return result
+    })
 
     // 热重载恢复：优先接管主管里还活着的 pty 会话
     const restored = await controller.restore()
 
     // 启动时是否被 bat/快捷方式指定了「自动进某个内容包」
     const autoPackId = (await window.spark.getAutoPack?.()) || ''
-    const autoPack = BUILTIN_PACKS.find((p) => p.id === autoPackId)
+    let library: string | null = null
+    try { library = preferences.getItem(LIBRARY_KEY) } catch { /* Built-in startup packs remain available. */ }
+    const autoPack = libraryPacks(library).find((p) => p.id === autoPackId)
 
-    if (autoPack) {
+    if (autoPack && !restored) {
       // 双击快捷方式直达：不开默认空标签，直接建包对应的会话
       console.log(`[boot] 自动启动内容包：${autoPack.id}`)
-      void launchPack(controller, shellPath, autoPack, workspace.current)
+      void packBar.launch(autoPack, true)
     } else if (!restored) {
       await controller.create(shellPath, workspace.current || undefined)
+      if (autoPackId && !autoPack) workspaceBar.showError('初始化内容包已不存在，未注入或发送内容')
     }
 
     // 首个会话在 bus 监听注册前就绪时，显式补绑 find 目标
     const first = controller.active()
     if (first) {
+      messages.setSession(first)
       findBox.setSession(first)
       scrollBar.bind(first)
       statusBar.setZoom(first.getZoom())
@@ -152,9 +207,12 @@ async function main() {
     bus.on('session:closed', ({ id }) => {
       if (findBox.sessionId === id) findBox.setSession(null)
       if (scrollBar.sessionId === id) scrollBar.unbind()
+      if (messages.sessionId === id) messages.setSession(null)
     })
+    window.spark.startup?.ready()
   } catch (err) {
     console.error('[boot][FATAL]', err)
+    window.spark.startup?.failed(String(err))
   }
 }
 

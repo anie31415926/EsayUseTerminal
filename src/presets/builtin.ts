@@ -1,5 +1,6 @@
 import type { InjectionPack } from './types'
 import { CODEX_SCROLLBACK_ARGS } from '../shared/codex'
+import { GEMINI_INPUT_READY_PATTERN } from '../shared/gemini'
 
 /**
  * 内置注入包。新增包直接往这个数组里加即可；UI 会自动渲染。
@@ -36,7 +37,27 @@ export const BUILTIN_PACKS: InjectionPack[] = [
     launchCommand: `codex ${CODEX_SCROLLBACK_ARGS.join(' ')} --dangerously-bypass-approvals-and-sandbox`,
     inputReadyPattern: '^\\s*›\\s*$',
     injectText: A1_PROMPT,
-    autoSubmit: true,
-    inputEditor: true
+    inputTransport: 'codex-editor',
+    autoSubmit: true
+  },
+  {
+    id: 'gemini-a1-full-access',
+    name: 'Gemini · A1 全权限',
+    description: '在所选工作区启动 Gemini 并发送仓记契约；未选择工作区时使用 Project-A1（审批模式可在管理器设置中配置）',
+    cwd: A1_ROOT,
+    launchCommand: 'gemini',
+    inputReadyPattern: GEMINI_INPUT_READY_PATTERN,
+    injectText: A1_PROMPT,
+    inputTransport: 'paste',
+    autoSubmit: true
+  },
+  {
+    id: 'gemini-cli',
+    name: 'Gemini · 本地 CLI',
+    description: '在所选工作区启动本机 Gemini CLI（自动应用管理器/设置中的默认模型与启动参数）',
+    launchCommand: 'gemini',
+    inputReadyPattern: GEMINI_INPUT_READY_PATTERN,
+    inputTransport: 'paste',
+    autoSubmit: true
   }
 ]

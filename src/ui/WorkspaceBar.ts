@@ -1,4 +1,5 @@
 import { registerInputShortcut } from '../shortcuts'
+import { preserveViewport } from '../core/LayoutChanges'
 
 /** The view delegates directory validation and terminal creation to its caller. */
 export class WorkspaceBar {
@@ -6,44 +7,61 @@ export class WorkspaceBar {
   private buttons: HTMLButtonElement[]
   private error: HTMLElement
   private busy = false
+  private appliedValue: string
+  private events = new AbortController()
+  private unregister: () => void
 
-  constructor(private onApply: (cwd: string) => Promise<string>, initial = '') {
+  constructor(private onApply: (cwd: string) => Promise<string>, initial = '', private reveal: () => void = () => {}) {
     const bar = document.getElementById('workspace-bar')!
     this.input = bar.querySelector('input')!
     this.input.value = initial
+    this.appliedValue = initial
     this.buttons = [...bar.querySelectorAll<HTMLButtonElement>('[data-act]')]
     this.error = document.getElementById('workspace-error')!
-    this.input.addEventListener('input', () => this.clearError())
-    bar.querySelector('[data-act="browse"]')!.addEventListener('click', async () => {
-      try {
-        const picked = await window.spark.pickFolder()
-        if (picked) { this.input.value = picked; await this.apply() }
-      } catch (error) { this.showError(error) }
-    })
-    bar.querySelector('[data-act="go"]')!.addEventListener('click', () => void this.apply())
-    registerInputShortcut('workspace.save', this.input, () => void this.apply())
+    const { signal } = this.events
+    this.input.addEventListener('input', () => this.clearError(), { signal })
+    bar.querySelector('[data-act="browse"]')!.addEventListener('click', () => void this.apply(true), { signal })
+    bar.querySelector('[data-act="go"]')!.addEventListener('click', () => void this.apply(), { signal })
+    this.unregister = registerInputShortcut('workspace.save', this.input, () => void this.apply())
   }
 
+  get canCollapse() { return !this.busy && this.error.hidden && this.input.value === this.appliedValue }
+
+  dispose() { this.events.abort(); this.unregister() }
+
   showError(error: unknown) {
-    const message = error instanceof Error ? error.message : String(error)
-    this.error.textContent = message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
-    this.error.hidden = false
-    this.input.setAttribute('aria-invalid', 'true')
+    preserveViewport(() => {
+      this.reveal()
+      const message = error instanceof Error ? error.message : String(error)
+      this.error.textContent = message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+      this.error.hidden = false
+      this.input.setAttribute('aria-invalid', 'true')
+    })
   }
 
   private clearError() {
-    this.error.hidden = true
-    this.error.textContent = ''
-    this.input.removeAttribute('aria-invalid')
+    preserveViewport(() => {
+      this.error.hidden = true
+      this.error.textContent = ''
+      this.input.removeAttribute('aria-invalid')
+    })
   }
 
-  private async apply() {
+  private async apply(browse = false) {
     if (this.busy) return
     this.busy = true
     this.clearError()
     this.input.disabled = true
     for (const button of this.buttons) button.disabled = true
-    try { this.input.value = await this.onApply(this.input.value) }
+    try {
+      if (browse) {
+        const picked = await window.spark.pickFolder()
+        if (!picked) return
+        this.input.value = picked
+      }
+      this.input.value = await this.onApply(this.input.value)
+      this.appliedValue = this.input.value
+    }
     catch (error) { this.showError(error) }
     finally {
       this.busy = false

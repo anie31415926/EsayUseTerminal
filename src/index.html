@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; worker-src 'self' blob:;" />
+        content="default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; worker-src 'self' blob:;" />
   <title>Spark Terminal</title>
   <link rel="icon" href="./icon.png" type="image/png" />
   <link rel="stylesheet" href="./styles/base.css" />
@@ -14,6 +14,11 @@
     <header id="titlebar">
       <div class="window-caption">
         <span class="logo">⚡ Spark</span>
+        <div id="window-instance" class="window-instance" hidden>
+          <span class="window-instance-mark" aria-hidden="true"></span>
+          <span class="window-instance-name"></span>
+          <span class="window-instance-id"></span>
+        </div>
         <div class="window-controls no-drag">
           <button id="win-min" title="最小化">─</button>
           <button id="win-max" title="最大化">□</button>
@@ -24,8 +29,10 @@
         <div class="tab-strip">
           <nav id="tabbar" aria-label="终端标签"></nav>
         </div>
+        <button id="btn-workspace-toggle" class="ghost-btn" title="收起工作区与内容包"></button>
         <button id="btn-new-tab" class="ghost-btn" title="新建标签">+</button>
         <button id="btn-new-window" class="ghost-btn new-window-btn" title="新建窗口">新窗口</button>
+        <button id="btn-instance-manager" class="ghost-btn" title="实例管理器" aria-label="打开实例管理器"></button>
       </div>
     </header>
 
@@ -37,7 +44,7 @@
       <span class="ws-sep"></span>
       <span class="ws-label">内容包</span>
       <select id="pack-select" title="选择一个注入内容包"></select>
-      <button id="pack-launch" title="启动并发送选中的内容包">🚀</button>
+      <button id="pack-launch" title="在当前标签启动并发送选中的内容包">🚀</button>
     </div>
 
     <div id="workspace-error" role="alert" hidden></div>
@@ -48,8 +55,9 @@
       <span class="spacer"></span>
       <span id="status-dim">0 x 0</span>
       <span id="status-zoom">100%</span>
+      <button id="btn-gemini" class="status-gemini" title="打开 Gemini 助手（Ctrl+Shift+G）">✦ Gemini</button>
       <button id="btn-shortcuts" class="status-shortcuts" title="快捷键">快捷键</button>
-      <button id="btn-settings" class="status-gear" title="设置（字号 / 主题）">⚙</button>
+      <button id="btn-settings" class="status-gear" title="设置（字号 / 主题 / Gemini 模型）">⚙</button>
     </footer>
   </div>
   <script type="module" src="./main.ts"></script>

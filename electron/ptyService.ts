@@ -10,6 +10,8 @@ import { shellArguments } from './shellIntegration'
 import { DraftEditorBridge, draftEditorEnvironment } from './draftEditor'
 import { ProcessTreeCleanup } from './ProcessTreeCleanup'
 import type { PtyCompatibility } from '../src/shared/pty'
+import type { Preferences } from './Preferences'
+import { GEMINI_MODEL_KEY, normalizeGeminiModel } from '../src/shared/gemini'
 
 const compatibility: PtyCompatibility = process.platform === 'win32'
   ? { windowsPty: { backend: 'conpty', buildNumber: Number(release().split('.')[2]) || 0 } }
@@ -63,6 +65,7 @@ class PtySession {
   private proc: pty.IPty
   private win: BrowserWindow
   readonly shellPath: string
+  readonly cwd: string
   /**
    * 进程是否已经结束。
    * 对已退出的 pty 再 kill 是纯粹的坑（Windows 上会 fork 枚举控制台进程的 agent 并抛
@@ -75,11 +78,12 @@ class PtySession {
   private disposables: { dispose: () => void }[] = []
   private editor: DraftEditorBridge | null = null
 
-  constructor(win: BrowserWindow, shellPath: string, cwd: string, cols: number, rows: number) {
+  constructor(win: BrowserWindow, shellPath: string, cwd: string, cols: number, rows: number, preferences?: Preferences) {
     this.id = randomUUID()
     this.ownerId = win.webContents.id
     this.win = win
     this.shellPath = shellPath
+    this.cwd = cwd
     if (process.platform === 'win32') {
       this.editor = new DraftEditorBridge(
         (request) => { if (canSend(win)) win.webContents.send(`pty:edit:${this.id}`, request) },
@@ -87,7 +91,9 @@ class PtySession {
       )
     }
     try {
-      this.proc = spawnPty(shellPath, cwd, cols, rows, this.editor ? { ...draftEditorEnvironment(), SPARK_DRAFT_PIPE: this.editor.pipe } : {})
+      const geminiModel = preferences ? normalizeGeminiModel(preferences.getItem(GEMINI_MODEL_KEY)) : ''
+      const prefEnv = preferences ? { SPARK_PREFERENCES_DIR: preferences.directory, ...(geminiModel && geminiModel !== 'auto' ? { SPARK_GEMINI_MODEL: geminiModel } : {}) } : {}
+      this.proc = spawnPty(shellPath, cwd, cols, rows, { SPARK_SESSION_ID: this.id, ...prefEnv, ...(this.editor ? { ...draftEditorEnvironment(), SPARK_DRAFT_PIPE: this.editor.pipe } : {}) })
     } catch (error) { this.editor?.dispose(); throw error }
 
     // pty 输出 -> 合帧后推给渲染进程（高频 cat/日志输出时按 ~16ms 合批，减少 IPC 洪水）
@@ -114,7 +120,7 @@ class PtySession {
   }
 
   write(data: string) { this.proc.write(data) }
-  completeEdit(id: string, text: string | null) { this.editor?.complete(id, text) }
+  completeEdit(id: string, text: string | null) { return this.editor?.complete(id, text) }
   resize(cols: number, rows: number) {
     try { this.proc.resize(cols, rows) } catch { /* 已退出的 pty 忽略 */ }
   }
@@ -123,7 +129,7 @@ class PtySession {
   kill() {
     if (this.exited) return
     this.exited = true            // 先置位再 kill，防止 onExit 与调用方重入
-    this.editor?.dispose()
+    try { this.editor?.dispose() } catch (error) { console.error('[pty:cleanup] editor disposal failed', error) }
     if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null }
     for (const d of this.disposables) { try { d.dispose() } catch { /* noop */ } }
     this.disposables = []
@@ -186,7 +192,7 @@ function defaultCwd(): string {
 }
 
 /** 校验目录（不只是「存在」：路径可能是个文件，或者是空串） */
-function resolveCwd(value = ''): string {
+export function resolveCwd(value = ''): string {
   let requested = value.trim()
   if ((requested.startsWith('"') && requested.endsWith('"')) ||
       (requested.startsWith("'") && requested.endsWith("'"))) requested = requested.slice(1, -1)
@@ -222,7 +228,7 @@ function ownedSession(ownerId: number, id: string): PtySession | undefined {
   return session?.ownerId === ownerId ? session : undefined
 }
 
-export function registerPtyIpc() {
+export function registerPtyIpc(preferences?: Preferences) {
   // 新建会话：返回 sessionId（shell 必须命中白名单）
   ipcMain.handle('pty:spawn', async (e, opts: { cols?: number; rows?: number; cwd?: string; shell?: string }) => {
     const win = BrowserWindow.fromWebContents(e.sender)
@@ -234,16 +240,16 @@ export function registerPtyIpc() {
     const cwd = resolveCwd(requestedCwd)
     console.log(`[pty:spawn] shell=${shellPath} requestedCwd='${requestedCwd}' -> cwd='${cwd}'`)
 
-    const s = new PtySession(win, shellPath, cwd, opts?.cols ?? 80, opts?.rows ?? 24)
+    const s = new PtySession(win, shellPath, cwd, opts?.cols ?? 80, opts?.rows ?? 24, preferences)
     sessions.set(s.id, s)
-    return { id: s.id, shellPath, candidates, ...compatibility }
+    return { id: s.id, shellPath, cwd, candidates, ...compatibility }
   })
 
   ipcMain.on('pty:write', (e, id: string, data: string) => ownedSession(e.sender.id, id)?.write(data))
   ipcMain.handle('pty:edit-complete', (e, sessionId: string, requestId: string, text: string | null) => {
     const session = ownedSession(e.sender.id, sessionId)
     if (!session) throw new Error('终端已关闭')
-    session.completeEdit(requestId, text)
+    return session.completeEdit(requestId, text)
   })
   ipcMain.on('pty:resize', (e, id: string, cols: number, rows: number) => ownedSession(e.sender.id, id)?.resize(cols, rows))
   ipcMain.on('pty:kill', (e, id: string) => {
@@ -253,7 +259,7 @@ export function registerPtyIpc() {
 
   // 渲染进程热重载后重建会话列表用
   ipcMain.handle('pty:list', (e) =>
-    [...sessions.values()].filter((s) => s.ownerId === e.sender.id).map((s) => ({ id: s.id, shellPath: s.shellPath, ...compatibility }))
+    [...sessions.values()].filter((s) => s.ownerId === e.sender.id).map((s) => ({ id: s.id, shellPath: s.shellPath, cwd: s.cwd, ...compatibility }))
   )
   ipcMain.handle('shell:detect', () => getCachedCandidates())
   ipcMain.handle('workspace:resolve', (_e, cwd: string) => resolveCwd(cwd))

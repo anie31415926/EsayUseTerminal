@@ -1,5 +1,6 @@
 import { registerShortcut } from '../shortcuts'
 import { shortcutLabel } from '../shortcuts/bindings'
+import { prepareLayoutChange } from '../core/LayoutChanges'
 
 let nextEditor = 0
 
@@ -68,8 +69,9 @@ export class NativeDraftEditor {
 
   show(active: boolean) {
     if (!this.request || !active || this.dialog.open) return
+    prepareLayoutChange()
     this.dialog.showModal()
-    this.textarea.focus()
+    this.textarea.focus({ preventScroll: true })
     if (this.selectOnOpen) this.textarea.select()
     else this.textarea.setSelectionRange(this.textarea.value.length, this.textarea.value.length)
     this.selectOnOpen = false
@@ -78,6 +80,7 @@ export class NativeDraftEditor {
   closeRequest(id: string) {
     if (this.request?.id !== id) return
     this.request = null
+    prepareLayoutChange()
     this.dialog.close()
     this.restoreFocus()
   }

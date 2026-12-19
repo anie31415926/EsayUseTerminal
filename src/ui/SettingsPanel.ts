@@ -1,6 +1,9 @@
 import { themeManager } from '../core/ThemeManager'
 import { bus } from '../core/EventBus'
 import { FONT_MIN, FONT_MAX } from '../terminal/TerminalSession'
+import { registerShortcut } from '../shortcuts'
+import { preferences } from '../core/preferences'
+import { BUILTIN_GEMINI_MODELS, GEMINI_MODEL_KEY, normalizeGeminiModel, type GeminiModelOption } from '../shared/gemini'
 
 export interface SettingsAccess {
   getFontSize: () => number
@@ -19,7 +22,11 @@ export class SettingsPanel {
   private fontSlider: HTMLInputElement
   private fontValue: HTMLSpanElement
   private themeSelect: HTMLSelectElement
+  private geminiModelSelect: HTMLSelectElement
+  private geminiRefreshBtn: HTMLButtonElement
+  private geminiModels: GeminiModelOption[] = [...BUILTIN_GEMINI_MODELS]
   private anchor: HTMLElement | null = null
+  private previousFocus: HTMLElement | null = null
 
   constructor(access: SettingsAccess) {
     this.access = access
@@ -39,6 +46,7 @@ export class SettingsPanel {
     this.fontSlider.max = String(FONT_MAX)
     this.fontSlider.step = '1'
     this.fontSlider.className = 'settings-slider'
+    this.fontSlider.setAttribute('aria-label', '字号')
     this.fontSlider.addEventListener('input', () => {
       const n = Number(this.fontSlider.value)
       this.access.setFontSize(n)
@@ -52,6 +60,7 @@ export class SettingsPanel {
     themeRow.className = 'settings-row'
     this.themeSelect = document.createElement('select')
     this.themeSelect.className = 'settings-select'
+    this.themeSelect.setAttribute('aria-label', '主题')
     for (const t of themeManager.list()) {
       const opt = document.createElement('option')
       opt.value = t.id
@@ -66,12 +75,40 @@ export class SettingsPanel {
     themeRow.appendChild(this.labelWith('主题'))
     themeRow.appendChild(this.themeSelect)
 
+    // -- Gemini 默认模型行
+    const geminiRow = document.createElement('div')
+    geminiRow.className = 'settings-row'
+    this.geminiRefreshBtn = document.createElement('button')
+    this.geminiRefreshBtn.type = 'button'
+    this.geminiRefreshBtn.className = 'settings-mini-btn'
+    this.geminiRefreshBtn.title = '从本机 gemini CLI 刷新可用模型列表'
+    this.geminiRefreshBtn.textContent = '刷新'
+    this.geminiRefreshBtn.addEventListener('click', () => { void this.loadGeminiModels(true) })
+    this.geminiModelSelect = document.createElement('select')
+    this.geminiModelSelect.className = 'settings-select'
+    this.geminiModelSelect.setAttribute('aria-label', 'Gemini 默认模型')
+    this.geminiModelSelect.addEventListener('change', () => {
+      const next = normalizeGeminiModel(this.geminiModelSelect.value)
+      if (window.spark.gemini?.setModel) {
+        void window.spark.gemini.setModel(next).then((saved) => bus.emit('gemini:model-changed', { model: saved })).catch(() => {})
+      } else {
+        try { preferences.setItem(GEMINI_MODEL_KEY, next) } catch { /* ignore */ }
+        bus.emit('gemini:model-changed', { model: next })
+      }
+    })
+    geminiRow.appendChild(this.labelWith('Gemini 默认模型', this.geminiRefreshBtn))
+    geminiRow.appendChild(this.geminiModelSelect)
+    this.renderGeminiModels()
+    window.spark?.preferences?.onChange?.((key) => { if (key === GEMINI_MODEL_KEY) this.renderGeminiModels() })
+    bus.on('gemini:model-changed', () => this.renderGeminiModels())
+
     const hint = document.createElement('div')
     hint.className = 'settings-hint'
     hint.textContent = '字号改动立即生效并自动保存 · Ctrl+滚轮 也可缩放'
 
     this.el.appendChild(fontRow)
     this.el.appendChild(themeRow)
+    this.el.appendChild(geminiRow)
     this.el.appendChild(hint)
     if (access.onOpenShortcuts) {
       const shortcuts = document.createElement('button')
@@ -87,9 +124,15 @@ export class SettingsPanel {
       const target = e.target as Node
       const btn = document.getElementById('btn-settings')
       if (this.el.contains(target) || btn?.contains(target)) return
-      this.close()
+      this.close(false)
     })
     window.addEventListener('resize', () => this.position())
+    bus.on('session:active', () => { if (this.open) this.sync() })
+    registerShortcut('settings.close', {
+      allowInEditable: true, priority: 20,
+      when: (event) => this.open && event.target instanceof Node && (this.el.contains(event.target) || event.target === this.anchor),
+      run: () => this.close()
+    })
   }
 
   private labelWith(text: string, extra?: HTMLElement): HTMLDivElement {
@@ -103,11 +146,41 @@ export class SettingsPanel {
     return wrap
   }
 
+  private renderGeminiModels() {
+    const current = normalizeGeminiModel(preferences.getItem(GEMINI_MODEL_KEY))
+    const list = this.geminiModels.some((m) => m.id === current)
+      ? this.geminiModels
+      : [...this.geminiModels, { id: current, label: current }]
+    this.geminiModelSelect.replaceChildren()
+    for (const model of list) {
+      const opt = document.createElement('option')
+      opt.value = model.id
+      opt.textContent = model.label
+      if (model.description) opt.title = model.description
+      this.geminiModelSelect.appendChild(opt)
+    }
+    this.geminiModelSelect.value = current
+  }
+
+  private async loadGeminiModels(forceRefresh: boolean) {
+    if (!window.spark.gemini?.listModels) return
+    this.geminiRefreshBtn.disabled = true
+    try {
+      const { models } = await window.spark.gemini.listModels(forceRefresh)
+      if (models.length) this.geminiModels = models
+      this.renderGeminiModels()
+    } catch { /* keep fallback list */ } finally {
+      this.geminiRefreshBtn.disabled = false
+    }
+  }
+
   private sync() {
     const cur = this.access.getFontSize()
     this.fontSlider.value = String(cur)
     this.fontValue.textContent = String(cur)
     this.themeSelect.value = themeManager.current.id
+    this.renderGeminiModels()
+    void this.loadGeminiModels(false)
   }
 
   toggle(anchor: HTMLElement) {
@@ -115,9 +188,11 @@ export class SettingsPanel {
     else {
       this.sync()
       this.open = true
+      this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
       this.anchor = anchor
       this.el.style.display = 'block'
       this.position()
+      this.fontSlider.focus({ preventScroll: true })
     }
   }
 
@@ -128,8 +203,10 @@ export class SettingsPanel {
     this.el.style.bottom = `${Math.max(8, Math.min(window.innerHeight - r.top + 6, window.innerHeight - this.el.offsetHeight - 8))}px`
   }
 
-  private close() {
+  private close(restoreFocus = true) {
+    const ownedFocus = this.el.contains(document.activeElement) || document.activeElement === this.anchor
     this.open = false
     this.el.style.display = 'none'
+    if (restoreFocus && ownedFocus && this.previousFocus?.isConnected) this.previousFocus.focus({ preventScroll: true })
   }
 }

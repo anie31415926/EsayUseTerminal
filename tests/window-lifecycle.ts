@@ -10,7 +10,7 @@ import { killAllSessions, registerPtyIpc } from '../electron/ptyService'
 import { registerClipboardImageIpc } from '../electron/clipboardImages'
 import { DraftEditorBridge, runDraftEditorHelper } from '../electron/draftEditor'
 import { readFile } from 'node:fs/promises'
-import type { ImageAttachment } from '../src/shared/images'
+import type { CachedAttachment, ImageAttachment } from '../src/shared/images'
 
 app.disableHardwareAcceleration()
 app.setPath('userData', process.env.SPARK_TEST_DATA!)
@@ -46,7 +46,11 @@ app.whenReady().then(async () => {
     const quote = (value: string) => `'${value.replaceAll("'", "''")}'`
     const command = `& ${quote(nodePath)} ${quote(resolve('tests/fixtures/session-child.mjs'))} parent ${quote(stateFile)}\r`
     await evaluate(win, `window.spark.write(${JSON.stringify(id)}, ${JSON.stringify(command)})`)
-    await waitFor(async () => existsSync(stateFile))
+    try { await waitFor(async () => existsSync(stateFile)) }
+    catch (error) {
+      console.error('Resource fixture terminal output:', await evaluate(win, 'window.windowTestOutput'))
+      throw error
+    }
     const state: { parent: number; child: number; port: number } = JSON.parse(await readFile(stateFile, 'utf8'))
     childProcesses.push(state.parent, state.child)
     assert.ok(isAlive(state.parent) && isAlive(state.child))
@@ -82,6 +86,8 @@ app.whenReady().then(async () => {
     assert.deepEqual(await evaluate(second, '(async () => (await window.spark.listSessions()).map(s => s.id))()'), [two.id])
     assert.equal(manager.autoPackFor(first.webContents.id), 'first-pack')
     assert.equal(manager.autoPackFor(second.webContents.id), 'second-pack')
+    assert.equal(manager.takeAutoPackFor(second.webContents.id), 'second-pack')
+    assert.equal(manager.takeAutoPackFor(second.webContents.id), '', 'renderer reload must not consume the startup pack twice')
     console.log('PASS native windows own separate terminals and startup content packs')
 
     await evaluate(first, `window.windowTestOutput = ''; window.spark.onData(${JSON.stringify(one.id)}, data => { window.windowTestOutput += data }); undefined`)
@@ -105,7 +111,7 @@ app.whenReady().then(async () => {
       await waitFor(async () => incoming !== null)
       const request = incoming as unknown as { id: string; text: string }
       assert.equal(request.text, '中文\nfull original draft')
-      bridge.complete(request.id, '替换 😀\nall lines')
+      await bridge.complete(request.id, '替换 😀\nall lines')
       await editing
       assert.equal(await readFile(editFile, 'utf8'), '替换 😀\nall lines')
       assert.throws(() => bridge.complete(request.id, 'replay'), /已结束/)
@@ -113,7 +119,7 @@ app.whenReady().then(async () => {
       incoming = null
       const cancelled = runDraftEditorHelper()
       await waitFor(async () => incoming !== null)
-      bridge.complete((incoming as unknown as { id: string }).id, null)
+      await bridge.complete((incoming as unknown as { id: string }).id, null)
       await cancelled
       assert.equal(await readFile(editFile, 'utf8'), '替换 😀\nall lines')
       console.log('PASS cancelling native draft editing leaves the application file unchanged')
@@ -150,6 +156,17 @@ app.whenReady().then(async () => {
     console.log('PASS removed drafts are deleted while sent screenshots remain readable until window close')
     await assert.rejects(evaluate(first, 'window.spark.images.add(new Uint8Array([1, 2, 3]))'), /无法读取/)
     console.log('PASS invalid image bytes fail explicitly without creating a cached attachment')
+
+    const clip = await evaluate<CachedAttachment>(first, "window.spark.images.addVideo(new Uint8Array([1, 2, 3]), 'webm')")
+    assert.ok(clip.path.endsWith('.webm'))
+    assert.deepEqual(await readFile(clip.path), Buffer.from([1, 2, 3]))
+    await assert.rejects(evaluate(first, "window.spark.images.addVideo(new Uint8Array([1]), 'txt')"), /不支持的视频格式/)
+    await assert.rejects(evaluate(first, `window.spark.images.preview(${JSON.stringify(clip.id)})`), /截图已移除/)
+    await evaluate(second, `window.spark.images.release([${JSON.stringify(clip.id)}])`)
+    assert.ok(existsSync(clip.path))
+    await evaluate(first, `window.spark.images.release([${JSON.stringify(clip.id)}])`)
+    assert.equal(existsSync(clip.path), false)
+    console.log('PASS clipboard videos preserve bytes, enforce allowed formats and belong only to the importing window')
 
     const ownerId = first.webContents.id
     const windowResource = await occupyResource(first, one.id, 'closed-window')
@@ -203,7 +220,8 @@ app.whenReady().then(async () => {
     await evaluate(second, `window.spark.write(${JSON.stringify(integrated.id)}, ${JSON.stringify('codex resume fake-thread\r')})`)
     await waitFor(() => evaluate(second, "window.integrationOutput.includes('INTEGRATION_ARGS=')"))
     const integrationOutput = await evaluate<string>(second, 'window.integrationOutput')
-    assert.match(integrationOutput, /INTEGRATION_ARGS=--no-alt-screen\|-c\|tui\.alternate_screen="?never"?\|-c\|tui\.fullscreen_transcript=false\|resume\|fake-thread/)
+    assert.match(integrationOutput, /INTEGRATION_ARGS=--no-alt-screen\|-c\|tui\.fullscreen_transcript=false\|resume\|fake-thread/)
+    assert.ok(!integrationOutput.includes('tui.alternate_screen='), 'shell adapter disabled shared-daemon navigation with an unsupported override')
     console.log('PASS PowerShell Codex integration preserves resume arguments and disables application-owned transcript scrolling')
     await evaluate(second, `window.integrationOutput = ''; window.spark.write(${JSON.stringify(integrated.id)}, ${JSON.stringify('codex --no-alt-screen --cd "C:\\folder with spaces"\r')})`)
     await waitFor(() => evaluate(second, "window.integrationOutput.includes('INTEGRATION_ARGS=')"))

@@ -4,21 +4,71 @@ import { registerPtyIpc, killAllSessions } from './ptyService'
 import { WindowManager } from './WindowManager'
 import { registerClipboardImageIpc } from './clipboardImages'
 import { runDraftEditorHelper } from './draftEditor'
+import { ApplicationShutdown } from './ApplicationShutdown'
+import { reportLifecycle } from './lifecycleLog'
+import { isolateWindowRuntime, launchWindowProcess } from './windowProcess'
+import { registerPreferenceIpc } from './preferenceIpc'
+import { saveWindowState } from './window'
+import { reportStartup } from './startupReport'
+import { registerInstanceIpc } from './instanceIpc'
+import { registerReviewMonitorIpc } from './reviewMonitorIpc'
+import { registerGeminiIpc } from './geminiService'
 
 // 关键：让 Windows 任务栏/开始菜单识别这是独立应用，而不是 electron.exe 的默认图标
 app.setAppUserModelId('com.sparkterminal.app')
 
-// 测试/多开逃生口：SPARK_ALLOW_MULTI=1 时跳过单实例锁，
-// 且允许用 SPARK_USER_DATA 指定独立 userData（互不干扰）
+// Shared application settings; each window gets a separate Chromium runtime below.
+const editingDraft = process.argv.includes('--spark-edit')
 if (process.env['SPARK_USER_DATA']) {
   app.setPath('userData', process.env['SPARK_USER_DATA'])
   mkdirSync(process.env['SPARK_USER_DATA'], { recursive: true })
 }
+const releaseRuntime = editingDraft ? () => {} : isolateWindowRuntime()
+app.on('quit', releaseRuntime)
 
-const windows = new WindowManager()
+const shutdown = new ApplicationShutdown({
+  cleanup: killAllSessions,
+  quit: () => app.quit(),
+  exit: (code) => app.exit(code),
+  report: reportLifecycle
+})
+const windows = new WindowManager(undefined, () => {
+  shutdown.request()
+})
+let openingWindow: Promise<void> | undefined
 
 function registerWindowIpc() {
-  ipcMain.handle('win:new', () => { windows.create() })
+  ipcMain.on('app:renderer-ready', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win || shutdown.started) return
+    if (!win.isVisible()) win.show()
+    if (!win.isVisible()) {
+      reportStartup('The main window remained hidden')
+      shutdown.request()
+      return
+    }
+    reportLifecycle('window-ready')
+    reportStartup()
+  })
+  ipcMain.on('app:renderer-failed', (_event, message: unknown) => {
+    if (typeof message !== 'string') return
+    reportLifecycle('renderer-startup-failed', message.slice(0, 2000))
+    reportStartup(message.slice(0, 2000))
+    shutdown.request()
+  })
+  ipcMain.handle('win:new', async (event) => {
+    if (shutdown.started) throw new Error('应用正在退出，请稍后重新启动')
+    if (openingWindow) return openingWindow
+    const source = BrowserWindow.fromWebContents(event.sender)
+    if (source) saveWindowState(source)
+    openingWindow = launchWindowProcess().catch(async (error: unknown) => {
+      reportLifecycle('window-launch-failed', String(error))
+      const options: Electron.MessageBoxOptions = { type: 'error', title: 'Spark Terminal', message: '新窗口未能打开', detail: String(error), buttons: ['确定'] }
+      if (source && !source.isDestroyed()) await dialog.showMessageBox(source, options)
+      else await dialog.showMessageBox(options)
+    }).finally(() => { openingWindow = undefined })
+    return openingWindow
+  })
   ipcMain.handle('win:minimize', (e) => BrowserWindow.fromWebContents(e.sender)?.minimize())
   ipcMain.handle('win:toggle-maximize', (e) => {
     const w = BrowserWindow.fromWebContents(e.sender)
@@ -38,46 +88,40 @@ function registerWindowIpc() {
     return r.canceled ? null : r.filePaths[0]
   })
   // 启动参数：双击快捷方式想直接进某个内容包时用（bat 里 set SPARK_AUTO_PACK=<id>）
-  ipcMain.handle('app:get-auto-pack', (event) => windows.autoPackFor(event.sender.id))
+  ipcMain.handle('app:get-auto-pack', (event) => windows.takeAutoPackFor(event.sender.id))
 }
 
-// One coordinator shares Chromium settings safely; every launch opens an independent window.
-const allowMulti = process.env['SPARK_ALLOW_MULTI'] === '1'
+// Every launch owns exactly one main window and its terminal process trees.
 const autoPackId = process.env['SPARK_AUTO_PACK'] || ''
-const editingDraft = process.argv.includes('--spark-edit')
-const gotLock = !editingDraft && (allowMulti || app.requestSingleInstanceLock({ autoPackId }))
 if (editingDraft) {
-  void app.whenReady().then(runDraftEditorHelper).then(() => app.exit(0), (error) => { console.error(error); app.exit(1) })
-} else if (!gotLock) {
-  app.quit()
+  // Compatibility for terminals started before the Node-only launcher was installed.
+  void runDraftEditorHelper().then(() => app.exit(0), (error) => { console.error(error); app.exit(1) })
 } else {
-  app.on('second-instance', (_event, _argv, _cwd, data) => {
-    const request = data as { autoPackId?: unknown } | undefined
-    const packId = typeof request?.autoPackId === 'string' ? request.autoPackId : ''
-    void app.whenReady().then(() => { windows.create(packId) })
-  })
-
-  app.whenReady().then(() => {
-    registerPtyIpc()
+  let initialized = false
+  app.whenReady().then(async () => {
+    reportLifecycle('started', app.getPath('sessionData'))
+    const preferences = await registerPreferenceIpc()
+    if (shutdown.started) return
+    registerPtyIpc(preferences)
+    registerGeminiIpc(preferences)
     registerClipboardImageIpc()
     registerWindowIpc()
-    windows.create(autoPackId)
-  })
+    const instances = await registerInstanceIpc(preferences)
+    const reviewMonitor = registerReviewMonitorIpc(preferences, instances.boot.manager, instances.launchRepair, instances.peer)
+    initialized = true
+    const window = windows.create(autoPackId, instances.initialBounds)
+    instances.attach(window)
+    reviewMonitor?.attach(window)
+  }).catch((error) => { reportLifecycle('startup-failed', String(error)); reportStartup(String(error)); shutdown.request() })
 
-  let cleanupStarted = false
-  let cleanupFinished = false
   app.on('before-quit', (event) => {
-    if (cleanupFinished) return
+    if (shutdown.readyToQuit) return
     event.preventDefault()
-    if (cleanupStarted) return
-    cleanupStarted = true
-    void killAllSessions().finally(() => {
-      cleanupFinished = true
-      app.quit()
-    })
+    shutdown.request()
   })
+  app.on('quit', () => shutdown.finished())
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit()
+    if (initialized) shutdown.request()
   })
 }
